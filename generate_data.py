@@ -1,17 +1,15 @@
 import json
-import os
 import uuid
 from faker import Faker
+from db import get_connection, user_table
 
 fake = Faker()
 REGIONS = ["NA", "EU", "ASIA"]
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
 
 
 def generate_users(n=300):
-    """Generate sample User objects with immutable OID and region state."""
     users = []
+
     for i in range(n):
         region = REGIONS[i % len(REGIONS)]
         users.append({
@@ -21,37 +19,64 @@ def generate_users(n=300):
             "region": region,
             "interests": [fake.word() for _ in range(3)]
         })
+
     return users
 
 
-def save_fragments(users):
-    """Horizontally fragment users by region and create a global OID directory."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    fragments = {region: {} for region in REGIONS}
-    directory = {}
+def clear_old_data(conn):
+    cursor = conn.cursor()
+
+    cursor.execute("DELETE FROM directory")
+    cursor.execute("DELETE FROM users_na")
+    cursor.execute("DELETE FROM users_eu")
+    cursor.execute("DELETE FROM users_asia")
+
+    conn.commit()
+    cursor.close()
+
+
+def insert_users(users):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    clear_old_data(conn)
+
+    counts = {region: 0 for region in REGIONS}
 
     for user in users:
         oid = user["oid"]
         region = user["region"]
-        if region not in fragments:
-            raise ValueError(f"Unknown region: {region}")
+        table = user_table(region)
 
-        # Keep region inside the object state to match the project schema.
-        fragments[region][oid] = user
-        directory[oid] = region
+        cursor.execute(
+            "INSERT INTO directory (oid, region) VALUES (%s, %s)",
+            (oid, region)
+        )
 
-    for region, fragment in fragments.items():
-        with open(os.path.join(DATA_DIR, f"node_{region}.json"), "w", encoding="utf-8") as f:
-            json.dump(fragment, f, indent=2, ensure_ascii=False)
+        cursor.execute(
+            f"""
+            INSERT INTO {table} (oid, username, bio, region, interests)
+            VALUES (%s, %s, %s, %s, CAST(%s AS JSON))
+            """,
+            (
+                oid,
+                user["username"],
+                user["bio"],
+                region,
+                json.dumps(user["interests"], ensure_ascii=False),
+            )
+        )
 
-    with open(os.path.join(DATA_DIR, "directory.json"), "w", encoding="utf-8") as f:
-        json.dump(directory, f, indent=2, ensure_ascii=False)
+        counts[region] += 1
 
-    print(f"Generated {len(users)} users")
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    print(f"Generated {len(users)} users into MySQL")
     for region in REGIONS:
-        print(f"- {region}: {len(fragments[region])} users")
-    print(f"Data files created in {DATA_DIR}")
+        print(f"- {region}: {counts[region]} users")
 
 
 if __name__ == "__main__":
-    save_fragments(generate_users(300))
+    insert_users(generate_users(300))

@@ -1,62 +1,39 @@
 from flask import Flask, request, jsonify
-import json
-import os
-import tempfile
+from db import get_connection, VALID_REGIONS
 
 app = Flask(__name__)
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-DIRECTORY_FILE = os.path.join(DATA_DIR, "directory.json")
-
 PORT = 5000
-VALID_REGIONS = {"NA", "EU", "ASIA"}
 
 
-def ensure_data_dir():
-    """Đảm bảo thư mục data tồn tại."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-
-
-def load_directory():
-    """Đọc file directory.json."""
-    ensure_data_dir()
-
-    if not os.path.exists(DIRECTORY_FILE):
-        return {}
-
+def close_db(conn=None, cursor=None):
     try:
-        with open(DIRECTORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except json.JSONDecodeError:
-        return {}
+        if cursor is not None:
+            cursor.close()
+    finally:
+        if conn is not None:
+            conn.close()
 
 
-def save_directory(data):
-    """Ghi directory.json an toàn bằng file tạm."""
-    ensure_data_dir()
-
-    fd, tmp_path = tempfile.mkstemp(
-        prefix="directory_",
-        suffix=".json",
-        dir=DATA_DIR
-    )
-
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-
-    os.replace(tmp_path, DIRECTORY_FILE)
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc):
+    # Trả lỗi dạng JSON để dễ debug, không hiện trang HTML Internal Server Error.
+    print("UNEXPECTED ERROR:", repr(exc))
+    return jsonify({
+        "error": str(exc),
+        "type": type(exc).__name__
+    }), 500
 
 
 @app.route("/", methods=["GET"])
 def index():
-    """Trang kiểm tra nhanh Directory Server."""
     return jsonify({
         "service": "Directory Server",
         "status": "alive",
+        "storage": "mysql",
         "port": PORT,
         "available_apis": [
             "GET /health",
+            "GET /test-db",
             "GET /lookup/<oid>",
             "GET /all",
             "POST /register",
@@ -67,78 +44,149 @@ def index():
 
 @app.route("/health", methods=["GET"])
 def health():
-    """Kiểm tra Directory Server còn sống."""
     return jsonify({
         "status": "alive",
         "service": "directory",
+        "storage": "mysql",
         "port": PORT
     })
 
 
+@app.route("/test-db", methods=["GET"])
+def test_db():
+    conn = None
+    cursor = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT DATABASE()")
+        database_name = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM directory")
+        total_directory = cursor.fetchone()[0]
+
+        return jsonify({
+            "status": "ok",
+            "database": database_name,
+            "directory_count": int(total_directory)
+        })
+    except Exception as exc:
+        return jsonify({
+            "status": "error",
+            "error": str(exc),
+            "type": type(exc).__name__
+        }), 500
+    finally:
+        close_db(conn, cursor)
+
+
 @app.route("/all", methods=["GET"])
 def get_all_directory():
-    """Xem toàn bộ mapping OID -> Region."""
-    directory = load_directory()
-    return jsonify({
-        "count": len(directory),
-        "directory": directory
-    })
+    conn = None
+    cursor = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT oid, region FROM directory ORDER BY oid")
+        rows = cursor.fetchall()
+
+        directory = {}
+        for oid, region in rows:
+            directory[str(oid)] = str(region)
+
+        return jsonify({
+            "count": len(directory),
+            "directory": directory
+        })
+    except Exception as exc:
+        print("ERROR in /all:", repr(exc))
+        return jsonify({
+            "error": str(exc),
+            "type": type(exc).__name__
+        }), 500
+    finally:
+        close_db(conn, cursor)
 
 
 @app.route("/lookup/<oid>", methods=["GET"])
 def lookup(oid):
-    """Tra cứu OID hiện đang nằm ở region nào."""
-    directory = load_directory()
-    region = directory.get(oid)
+    conn = None
+    cursor = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT region FROM directory WHERE oid = %s", (oid,))
+        row = cursor.fetchone()
 
-    if not region:
+        if not row:
+            return jsonify({
+                "error": f"OID {oid} not found"
+            }), 404
+
         return jsonify({
-            "error": f"OID {oid} not found"
-        }), 404
-
-    return jsonify({
-        "oid": oid,
-        "location": region
-    })
+            "oid": oid,
+            "location": str(row[0])
+        })
+    except Exception as exc:
+        print("ERROR in /lookup:", repr(exc))
+        return jsonify({
+            "error": str(exc),
+            "type": type(exc).__name__
+        }), 500
+    finally:
+        close_db(conn, cursor)
 
 
 @app.route("/register", methods=["POST"])
 def register():
-    """Đăng ký OID mới vào Directory."""
     data = request.get_json(silent=True) or {}
 
     oid = data.get("oid")
     region = data.get("region")
 
     if not oid or not region:
-        return jsonify({
-            "error": "oid and region are required"
-        }), 400
+        return jsonify({"error": "oid and region are required"}), 400
+
+    region = region.upper()
 
     if region not in VALID_REGIONS:
         return jsonify({
             "error": f"Invalid region: {region}. Must be one of {sorted(VALID_REGIONS)}"
         }), 400
 
-    directory = load_directory()
-    directory[oid] = region
-    save_directory(directory)
+    conn = None
+    cursor = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO directory (oid, region)
+            VALUES (%s, %s)
+            ON DUPLICATE KEY UPDATE region = VALUES(region)
+            """,
+            (oid, region)
+        )
+        conn.commit()
 
-    return jsonify({
-        "status": "registered",
-        "oid": oid,
-        "location": region
-    }), 201
+        return jsonify({
+            "status": "registered",
+            "oid": oid,
+            "location": region
+        }), 201
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
+        print("ERROR in /register:", repr(exc))
+        return jsonify({
+            "error": str(exc),
+            "type": type(exc).__name__
+        }), 500
+    finally:
+        close_db(conn, cursor)
 
 
 @app.route("/update", methods=["PUT"])
 def update():
-    """
-    Cập nhật vị trí mới cho OID.
-
-    expected_old_region dùng để tránh lỗi update nhầm nếu Directory
-    đã bị thay đổi trước đó.
-    """
     data = request.get_json(silent=True) or {}
 
     oid = data.get("oid")
@@ -146,54 +194,64 @@ def update():
     expected_old_region = data.get("expected_old_region")
 
     if not oid or not new_region:
-        return jsonify({
-            "error": "oid and new_region are required"
-        }), 400
+        return jsonify({"error": "oid and new_region are required"}), 400
+
+    new_region = new_region.upper()
 
     if new_region not in VALID_REGIONS:
         return jsonify({
             "error": f"Invalid region: {new_region}. Must be one of {sorted(VALID_REGIONS)}"
         }), 400
 
-    directory = load_directory()
+    conn = None
+    cursor = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT region FROM directory WHERE oid = %s", (oid,))
+        row = cursor.fetchone()
 
-    if oid not in directory:
+        if not row:
+            return jsonify({"error": "OID not found"}), 404
+
+        old_region = str(row[0])
+
+        if expected_old_region and old_region != expected_old_region:
+            return jsonify({
+                "error": "Directory changed before update",
+                "oid": oid,
+                "actual_old_region": old_region,
+                "expected_old_region": expected_old_region
+            }), 409
+
+        cursor.execute(
+            "UPDATE directory SET region = %s WHERE oid = %s",
+            (new_region, oid)
+        )
+        conn.commit()
+
         return jsonify({
-            "error": "OID not found"
-        }), 404
-
-    old_region = directory[oid]
-
-    if expected_old_region and old_region != expected_old_region:
-        return jsonify({
-            "error": "Directory changed before update",
+            "status": "updated",
             "oid": oid,
-            "actual_old_region": old_region,
-            "expected_old_region": expected_old_region
-        }), 409
-
-    directory[oid] = new_region
-    save_directory(directory)
-
-    return jsonify({
-        "status": "updated",
-        "oid": oid,
-        "old_location": old_region,
-        "new_location": new_region
-    })
+            "old_location": old_region,
+            "new_location": new_region
+        })
+    except Exception as exc:
+        if conn is not None:
+            conn.rollback()
+        print("ERROR in /update:", repr(exc))
+        return jsonify({
+            "error": str(exc),
+            "type": type(exc).__name__
+        }), 500
+    finally:
+        close_db(conn, cursor)
 
 
 if __name__ == "__main__":
-    ensure_data_dir()
-
     print(f"Directory Server running at http://localhost:{PORT}")
-    print(f"Directory file: {DIRECTORY_FILE}")
-    print("Available APIs:")
-    print("  GET  /health")
-    print("  GET  /lookup/<oid>")
-    print("  GET  /all")
-    print("  POST /register")
-    print("  PUT  /update")
+    print("Storage: MySQL")
+    print("RUNNING FILE:", __file__)
 
     app.run(
         host="0.0.0.0",

@@ -2,14 +2,13 @@ from flask import Flask, request, jsonify, render_template_string
 import json
 import os
 import time
-import uuid
 import sys
 import platform
 import subprocess
 import requests
 
 # ============================================================
-# DEMO UI AJAX VERSION - NO PAGE RELOAD
+# DEMO UI AJAX VERSION - MYSQL STORAGE - NO PAGE RELOAD
 #
 # Cách chạy:
 #   1) python generate_data.py
@@ -26,8 +25,6 @@ import requests
 # ============================================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-DIRECTORY_FILE = os.path.join(DATA_DIR, "directory.json")
 
 DIRECTORY_URL = "http://127.0.0.1:5000"
 SITE_URLS = {
@@ -216,76 +213,16 @@ def start_node_process(region):
 
 # ========================= DATA HELPERS =========================
 
-def safe_load_json(path, default=None):
-    if default is None:
-        default = {}
-    if not os.path.exists(path):
-        return default
+def fetch_directory_from_server():
+    """Lấy mapping OID -> Region từ Directory Server. Không đọc file JSON local nữa."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except json.JSONDecodeError:
-        return default
-
-
-def safe_save_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-
-
-def build_directory_from_node_files():
-    directory = {}
-    for region in REGIONS:
-        node_file = os.path.join(DATA_DIR, f"node_{region}.json")
-        node_data = safe_load_json(node_file, {})
-        if isinstance(node_data, dict):
-            for oid in node_data.keys():
-                directory[oid] = region
-    return directory
-
-
-def load_directory_file():
-    directory = safe_load_json(DIRECTORY_FILE, {})
-    if isinstance(directory, dict) and len(directory) > 0:
-        return directory
-
-    rebuilt = build_directory_from_node_files()
-    if rebuilt:
-        safe_save_json(DIRECTORY_FILE, rebuilt)
-        return rebuilt
+        resp = requests.get(f"{DIRECTORY_URL}/all", timeout=3)
+        if resp.status_code == 200:
+            return resp.json().get("directory", {})
+    except requests.exceptions.RequestException:
+        pass
 
     return {}
-
-
-def generate_sample_data(n=300):
-    os.makedirs(DATA_DIR, exist_ok=True)
-    fragments = {region: {} for region in REGIONS}
-    directory = {}
-    interests_pool = ["database", "social", "demo", "music", "sports", "travel", "coding", "ai", "books", "games"]
-
-    for i in range(n):
-        region = REGIONS[i % len(REGIONS)]
-        oid = str(uuid.uuid4())
-        user = {
-            "oid": oid,
-            "username": f"user_{i + 1}",
-            "bio": f"Sample social media profile {i + 1}",
-            "region": region,
-            "interests": [
-                interests_pool[i % len(interests_pool)],
-                interests_pool[(i + 1) % len(interests_pool)],
-                interests_pool[(i + 2) % len(interests_pool)],
-            ],
-        }
-        fragments[region][oid] = user
-        directory[oid] = region
-
-    for region in REGIONS:
-        safe_save_json(os.path.join(DATA_DIR, f"node_{region}.json"), fragments[region])
-
-    safe_save_json(DIRECTORY_FILE, directory)
-    return directory
 
 
 # ========================= SYSTEM HELPERS =========================
@@ -425,11 +362,6 @@ def move_user(oid, new_region):
 
         steps.append(f"Updated Directory: {oid} -> {new_region}")
 
-        local_directory = load_directory_file()
-        if oid in local_directory:
-            local_directory[oid] = new_region
-            safe_save_json(DIRECTORY_FILE, local_directory)
-
         delete_user(old_region, oid)
         steps.append(f"Deleted old copy from Node {old_region}")
         steps.append("Move completed. OID is unchanged.")
@@ -442,15 +374,118 @@ def move_user(oid, new_region):
         return None, steps, str(exc)
 
 
+
+def create_user_object_manually(oid, username, bio, region, interests_text):
+    steps = [f"Create request received for OID: {oid}"]
+
+    oid = (oid or "").strip()
+    username = (username or "").strip()
+    bio = (bio or "").strip()
+    region = (region or "").strip().upper()
+    interests_text = interests_text or ""
+
+    if not oid:
+        return None, steps, "OID is required."
+
+    if not username:
+        return None, steps, "Username is required."
+
+    if region not in SITE_URLS:
+        return None, steps, f"Invalid region: {region}. Must be one of {REGIONS}."
+
+    # 1. Check duplicate OID in Directory first.
+    try:
+        lookup_resp = requests.get(f"{DIRECTORY_URL}/lookup/{oid}", timeout=2)
+        if lookup_resp.status_code == 200:
+            current_region = lookup_resp.json().get("location", "UNKNOWN")
+            error = f"Duplicate OID: {oid} already exists in Directory at region {current_region}."
+            steps.append(f"ERROR: {error}")
+            return None, steps, error
+
+        if lookup_resp.status_code != 404:
+            error = f"Cannot verify duplicate OID. Directory response: {lookup_resp.text}"
+            steps.append(f"ERROR: {error}")
+            return None, steps, error
+
+        steps.append("Directory check passed: OID does not exist.")
+    except requests.exceptions.RequestException as exc:
+        error = f"Directory Server unavailable while checking duplicate OID: {exc}"
+        steps.append(f"ERROR: {error}")
+        return None, steps, error
+
+    interests = [
+        item.strip()
+        for item in interests_text.split(",")
+        if item.strip()
+    ]
+
+    user = {
+        "oid": oid,
+        "username": username,
+        "bio": bio,
+        "region": region,
+        "interests": interests,
+    }
+
+    # 2. Extra safety: check duplicate object inside target Regional Node.
+    try:
+        node_check_resp = requests.get(f"{SITE_URLS[region]}/user/{oid}", timeout=2)
+        if node_check_resp.status_code == 200:
+            error = f"Duplicate OID: {oid} already exists in Regional Node {region}."
+            steps.append(f"ERROR: {error}")
+            return None, steps, error
+    except requests.exceptions.RequestException:
+        # If the target node is down, the POST step below will report a clearer error.
+        pass
+
+    # 3. Insert into Regional Node.
+    try:
+        create_resp = requests.post(f"{SITE_URLS[region]}/user", json=user, timeout=3)
+        if create_resp.status_code != 201:
+            error = f"Cannot create user in Node {region}: {create_resp.text}"
+            steps.append(f"ERROR: {error}")
+            return None, steps, error
+
+        steps.append(f"Inserted User object into Regional Node {region}.")
+    except requests.exceptions.RequestException as exc:
+        error = f"Cannot connect to Regional Node {region}: {exc}"
+        steps.append(f"ERROR: {error}")
+        return None, steps, error
+
+    # 4. Register OID in Directory Server.
+    try:
+        register_resp = requests.post(
+            f"{DIRECTORY_URL}/register",
+            json={"oid": oid, "region": region},
+            timeout=3,
+        )
+
+        if register_resp.status_code not in (200, 201):
+            # Rollback object if Directory registration fails.
+            delete_user(region, oid)
+            error = f"Directory registration failed. Rolled back user in Node {region}. Response: {register_resp.text}"
+            steps.append(f"ERROR: {error}")
+            return None, steps, error
+
+        steps.append(f"Registered Directory mapping: {oid} -> {region}.")
+        steps.append("Create completed. New User object is now queryable by OID.")
+        return user, steps, None
+    except requests.exceptions.RequestException as exc:
+        delete_user(region, oid)
+        error = f"Directory Server unavailable during register. Rolled back user in Node {region}: {exc}"
+        steps.append(f"ERROR: {error}")
+        return None, steps, error
+
+
 def get_ui_state():
-    directory = load_directory_file()
+    directory = fetch_directory_from_server()
     items = list(directory.items())
     return {
         "health": health_check(),
         "directory_items": items,
         "directory_preview": items[:10],
         "directory_count": len(directory),
-        "directory_file": DIRECTORY_FILE,
+        "directory_file": "MySQL table: directory",
     }
 
 
@@ -521,6 +556,18 @@ HTML = """
             if (!button) return;
             button.textContent = button.dataset.originalText || button.textContent;
             button.disabled = false;
+        }
+
+        function generateUuidValue() {
+            if (window.crypto && window.crypto.randomUUID) {
+                return window.crypto.randomUUID();
+            }
+
+            return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {
+                const r = Math.random() * 16 | 0;
+                const v = c === "x" ? r : (r & 0x3 | 0x8);
+                return v.toString(16);
+            });
         }
 
         function renderHealth(health) {
@@ -756,6 +803,8 @@ HTML = """
             const generateBtn = document.getElementById("generate-btn");
             const queryForm = document.getElementById("query-form");
             const moveForm = document.getElementById("move-form");
+            const createUserForm = document.getElementById("create-user-form");
+            const generateCreateOidBtn = document.getElementById("generate-create-oid-btn");
             const querySelect = document.getElementById("query-oid-select");
             const queryInput = document.getElementById("query-oid-input");
             const moveSelect = document.getElementById("move-oid-select");
@@ -865,6 +914,40 @@ HTML = """
                 });
             }
 
+            if (generateCreateOidBtn) {
+                generateCreateOidBtn.addEventListener("click", function (event) {
+                    event.preventDefault();
+                    const oidInput = document.getElementById("create-oid");
+                    if (oidInput) oidInput.value = generateUuidValue();
+                });
+            }
+
+            if (createUserForm) {
+                createUserForm.addEventListener("submit", async function (event) {
+                    event.preventDefault();
+                    const button = createUserForm.querySelector("button[type='submit']");
+                    setBusy(button, "Creating...");
+                    try {
+                        const formData = new FormData(createUserForm);
+                        const response = await fetch("/api/create-user", { method: "POST", body: formData });
+                        const data = await response.json();
+                        renderResult(data, true);
+                        await refreshState();
+
+                        if (!data.error && data.user) {
+                            const createdOid = data.user.oid || "";
+                            const queryInput = document.getElementById("query-oid-input");
+                            const moveInput = document.getElementById("move-oid-input");
+                            if (queryInput) queryInput.value = createdOid;
+                            if (moveInput) moveInput.value = createdOid;
+                            createUserForm.reset();
+                        }
+                    } finally {
+                        clearBusy(button);
+                    }
+                });
+            }
+
             if (querySelect) {
                 querySelect.addEventListener("change", function () {
                     fillManualOidFromSelect("query-oid-select", "query-oid-input");
@@ -938,7 +1021,7 @@ HTML = """
             </div>
 
             <p class="small">
-                Data file: <span id="directory-file"></span>
+                Storage: <span id="directory-file"></span>
             </p>
         </section>
 
@@ -956,7 +1039,7 @@ HTML = """
                 </div>
 
                 <div class="note warning-note no-data-message hidden" style="margin-top: 10px;">
-                    Dropdown đang trống vì chưa có dữ liệu trong directory.json.
+                    Dropdown đang trống vì chưa có dữ liệu trong MySQL Directory table.
                 </div>
 
                 <button type="submit">Query User</button>
@@ -1012,6 +1095,46 @@ HTML = """
             </div>
         </section>
 
+        <section class="card full">
+            <h2>5. Create User Object Manually</h2>
+            <form id="create-user-form">
+                <label>OID</label>
+                <div class="manual-oid-row">
+                    <input id="create-oid" name="oid" type="text" placeholder="Nhập OID thủ công hoặc bấm Generate UUID" required>
+                    <button id="generate-create-oid-btn" type="button">Generate UUID</button>
+                </div>
+                <div class="field-hint">
+                    Nếu OID đã tồn tại trong Directory, hệ thống sẽ báo trùng OID và không tạo user mới.
+                </div>
+
+                <label>Username</label>
+                <input name="username" type="text" placeholder="Ví dụ: hoang_demo" required>
+
+                <label>Bio</label>
+                <input name="bio" type="text" placeholder="Mô tả ngắn về user object">
+
+                <label>Region</label>
+                <select name="region" required>
+                    <option value="NA">NA</option>
+                    <option value="EU">EU</option>
+                    <option value="ASIA">ASIA</option>
+                </select>
+
+                <label>Interests</label>
+                <input name="interests" type="text" placeholder="Ví dụ: music, football, ai">
+                <div class="field-hint">
+                    Nhập các sở thích cách nhau bằng dấu phẩy. Ví dụ: music, football, ai
+                </div>
+
+                <button type="submit">Create User Object</button>
+            </form>
+
+            <div class="note" style="margin-top: 12px;">
+                Chức năng này thêm một User object mới vào Regional Node đã chọn, sau đó đăng ký OID vào Directory Server.
+                Nếu OID bị trùng, hệ thống báo lỗi và không ghi đè dữ liệu cũ.
+            </div>
+        </section>
+
         <div id="result-area" class="full"></div>
     </div>
 </main>
@@ -1034,16 +1157,61 @@ def api_state():
 
 @app.route("/api/generate-data", methods=["POST"])
 def api_generate_data():
-    generate_sample_data(300)
+    try:
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        result = subprocess.run(
+            [sys.executable, os.path.join(BASE_DIR, "generate_data.py")],
+            cwd=BASE_DIR,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+
+        output = (result.stdout or "") + ("\n" + result.stderr if result.stderr else "")
+
+        return jsonify({
+            "steps": [
+                "Run generate_data.py to insert 300 users into MySQL.",
+                output.strip() or "No output returned.",
+                "Refresh Directory Mapping Preview after generation."
+            ],
+            "error": None if result.returncode == 0 else output.strip(),
+            "user": None,
+        })
+
+    except Exception as exc:
+        return jsonify({
+            "steps": ["Failed to run generate_data.py from Demo UI."],
+            "error": str(exc),
+            "user": None,
+        })
+
+
+@app.route("/api/create-user", methods=["POST"])
+def api_create_user():
+    oid = request.form.get("oid", "").strip()
+    username = request.form.get("username", "").strip()
+    bio = request.form.get("bio", "").strip()
+    region = request.form.get("region", "").strip().upper()
+    interests_text = request.form.get("interests", "").strip()
+
+    user, steps, error = create_user_object_manually(
+        oid=oid,
+        username=username,
+        bio=bio,
+        region=region,
+        interests_text=interests_text,
+    )
+
     return jsonify({
-        "steps": [
-            "Generated 300 users directly from Demo UI.",
-            "NA: 100 users, EU: 100 users, ASIA: 100 users.",
-            f"Directory file updated: {DIRECTORY_FILE}",
-            "Nếu các Regional Nodes đang chạy, bạn có thể refresh/query ngay vì node đọc JSON file mỗi request.",
-        ],
-        "error": None,
-        "user": None,
+        "steps": steps,
+        "error": error,
+        "user": user,
     })
 
 
@@ -1110,6 +1278,6 @@ def api_start_node():
 if __name__ == "__main__":
     print("Demo UI running at http://127.0.0.1:8000")
     print("Project folder:", BASE_DIR)
-    print("Directory file:", DIRECTORY_FILE)
+    print("Storage: MySQL table: directory")
     print("Make sure Directory Server and all Regional Nodes are already running.")
     app.run(host="127.0.0.1", port=8000, debug=False, use_reloader=False)

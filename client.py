@@ -1,11 +1,9 @@
 import json
-import os
-import sys
 import time
 import requests
 
 # ============================================================
-# CLIENT FOR DISTRIBUTED SOCIAL MEDIA PROFILES
+# CLIENT FOR DISTRIBUTED SOCIAL MEDIA PROFILES - MYSQL VERSION
 #
 # Chạy sau khi đã chạy:
 #   python generate_data.py
@@ -17,10 +15,6 @@ import requests
 # Sau đó:
 #   python client.py
 # ============================================================
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-DIRECTORY_FILE = os.path.join(DATA_DIR, "directory.json")
 
 # Dùng 127.0.0.1 thay vì localhost để tránh lỗi localhost trỏ nhầm service.
 DIRECTORY_URL = "http://127.0.0.1:5000"
@@ -226,14 +220,18 @@ def move_user(oid, new_region):
 # ========================= LOCAL DATA HELPERS =========================
 
 def load_directory_file():
-    """Đọc file data/directory.json theo đường dẫn tuyệt đối của project."""
-    if not os.path.exists(DIRECTORY_FILE):
+    """Lấy Directory mapping từ Directory Server thay vì đọc file JSON local."""
+    try:
+        resp = requests.get(f"{DIRECTORY_URL}/all", timeout=3)
+        if resp.status_code == 200:
+            data = resp.json()
+            return data.get("directory", {})
+
+        print(f"Cannot load directory from server. Response: {safe_json_response(resp)}")
         return {}
 
-    try:
-        with open(DIRECTORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except json.JSONDecodeError:
+    except requests.exceptions.RequestException as exc:
+        print(f"Cannot connect to Directory Server to load OID samples: {exc}")
         return {}
 
 
@@ -256,7 +254,7 @@ def print_oid_samples(limit=5):
     directory = load_directory_file()
 
     if not directory:
-        print("No data found in directory.json")
+        print("No data found in MySQL Directory table. Run: python generate_data.py")
         return
 
     print("\nSAMPLE OIDs:")
@@ -300,7 +298,7 @@ def normal_demo():
     oid = first_oid_in_region()
 
     if not oid:
-        print("No data. Run: python generate_data.py")
+        print("No data in MySQL Directory table. Run: python generate_data.py")
         return
 
     print("\n========== NORMAL DEMO: QUERY + MOVE ==========")
@@ -332,7 +330,7 @@ def demo_kill_node_b():
     oid = first_oid_in_region("EU")
 
     if not oid:
-        print("No EU user found. Run: python generate_data.py first.")
+        print("No EU user found. Run: python generate_data.py first to insert MySQL data.")
         return
 
     print("\n========== FAILURE DEMO: KILL NODE B / EU ==========")
@@ -358,7 +356,7 @@ def demo_move_target_down():
     oid = first_oid_in_region("NA")
 
     if not oid:
-        print("No NA user found. Run: python generate_data.py first.")
+        print("No NA user found. Run: python generate_data.py first to insert MySQL data.")
         return
 
     print("\n========== FAILURE DEMO: TARGET NODE DOWN DURING MOVE ==========")
@@ -442,10 +440,5 @@ def main():
 
 
 if __name__ == "__main__":
-    if not os.path.exists(DIRECTORY_FILE):
-        print(f"No data found at: {DIRECTORY_FILE}")
-        print("Run: python generate_data.py")
-        sys.exit(1)
-
     check_health()
     main()
