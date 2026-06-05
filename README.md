@@ -5,13 +5,14 @@
 **Project ID & Category:** #81 - Horizontal Object Fragmentation - Category 9: Distributed Object Management  
 **Student:** Võ Văn Hoàng  
 **Student ID:** N23DCCN090  
-**Course:** Distributed Database Systems
+**Course:** Distributed Database Systems  
+**Lecturer:** Lê Hà Thanh  
 
 ---
 
 ## 1. Project Overview
 
-This project implements a distributed object management system for **Social Media Profiles**. The system stores `User` objects and horizontally fragments them by the `Region` attribute.
+This project implements a distributed object management system for **Social Media Profiles**. The system stores `User` objects and horizontally fragments them by the `region` attribute.
 
 Each `User` object has the following schema:
 
@@ -21,74 +22,119 @@ Each `User` object has the following schema:
 | `username` | string | User account name |
 | `bio` | string | User biography/profile text |
 | `region` | enum: `NA`, `EU`, `ASIA` | Current region of the user |
-| `interests` | JSON/string array | User interests |
+| `interests` | JSON array | User interests |
 
 Main requirement:
 
-> A client can retrieve a `User` object by `OID` without knowing which regional site currently stores that user. When a user moves to another region, the `OID` must remain unchanged.
+> A client can retrieve a `User` object by `OID` without knowing which regional site currently stores that user. When a user moves to another region, the `OID` remains unchanged.
 
 ---
 
 ## 2. Distributed Database Concepts Used
 
-| Concept | How it is implemented |
+| Concept | Implementation in this project |
 |---|---|
-| Horizontal object fragmentation | Users are split by `region`: `NA`, `EU`, `ASIA` |
-| Object identity invariance | Each user receives one UUID-based `OID`; the `OID` is never changed |
-| Location transparency | The client/UI only uses `OID`; it does not need to know the physical node |
-| Directory-based object lookup | Directory Server maps `OID -> Region` |
-| Object migration | When a user moves region, object state is copied to the new node and Directory is updated |
-| Network awareness | Query needs Directory lookup + Regional Node fetch through HTTP/REST |
-| Serialization/Rehydration | User objects are stored in MySQL and returned as Python dictionaries/JSON responses when queried |
-| Garbage collection | After successful move, the old inactive copy is deleted from the old node |
-| Failure handling | Node failures are reported clearly; old copy is not deleted if target node is down |
-| Duplicate OID protection | Manual user creation checks Directory before inserting a new object |
+| Horizontal object fragmentation | Users are split into regional database servers by `region`: `NA`, `EU`, `ASIA` |
+| Object identity invariance | Each user has one global UUID-based `OID`; the `OID` is not changed during move |
+| Location transparency | The client/UI only provides `OID`; it does not need to know the physical node |
+| Directory-based lookup | Directory Server stores and returns mapping `OID -> Region` |
+| Directory replica/fallback | Directory Server runs on ports `5000`, `5010`, `5020`; if `5000` fails, client falls back to `5010` or `5020` |
+| Object migration | User object is copied to the new node, Directory is updated, then the old copy is deleted |
+| Duplicate OID protection | Manual creation checks Directory before inserting a new object |
+| Failure handling | Node/Directory failures are reported clearly; UI/client does not crash |
+| Multi-server storage simulation | Four MySQL containers simulate four database servers on different ports |
 
 ---
 
-## 3. System Architecture
+## 3. Current System Architecture
 
-The system contains one Directory Server, three Regional Nodes, a terminal client, and a web Demo UI.
+The current version uses **multiple MySQL database servers** through Docker containers and **multiple Directory Server replicas**.
+
+### 3.1. Flask services
 
 | Component | Port | Responsibility |
 |---|---:|---|
-| Directory Server | 5000 | Stores global mapping `OID -> Region` in MySQL table `directory` |
-| Node NA | 5001 | Stores users whose current region is `NA` in MySQL table `users_na` |
-| Node EU | 5002 | Stores users whose current region is `EU` in MySQL table `users_eu`; used as Node B in the main failure proof |
-| Node ASIA | 5003 | Stores users whose current region is `ASIA` in MySQL table `users_asia` |
-| Demo UI | 8000 | Web interface for query, move, create user object, kill/restart node, and failure proof |
+| Directory Server replica 1 | `5000` | First Directory endpoint attempted by client/UI |
+| Directory Server replica 2 | `5010` | Fallback Directory endpoint |
+| Directory Server replica 3 | `5020` | Fallback Directory endpoint |
+| Node NA | `5001` | Stores user objects whose current region is `NA` |
+| Node EU | `5002` | Stores user objects whose current region is `EU` |
+| Node ASIA | `5003` | Stores user objects whose current region is `ASIA` |
+| Demo UI | `8000` | Web interface for query, move, create, kill/restart, and failure proof |
+
+### 3.2. MySQL database servers
+
+| MySQL container | Host port | Database | Table | Purpose |
+|---|---:|---|---|---|
+| `mysql_directory` | `3310` | `directory_db` | `directory` | Stores global mapping `OID -> Region` |
+| `mysql_na` | `3311` | `node_na_db` | `users` | Stores NA user objects |
+| `mysql_eu` | `3312` | `node_eu_db` | `users` | Stores EU user objects |
+| `mysql_asia` | `3313` | `node_asia_db` | `users` | Stores ASIA user objects |
+
+### 3.3. High-level query flow
 
 ```text
 Client / Demo UI
       |
       | 1. lookup(OID)
       v
-Directory Server : OID -> Region
+Directory Server Replica 5000 / 5010 / 5020
       |
-      | 2. fetch object from correct node
+      | 2. returns Region
       v
 Node NA / Node EU / Node ASIA
+      |
+      | 3. returns User object
+      v
+Client / Demo UI
 ```
+
+### 3.4. Directory fallback flow
+
+```text
+Try Directory 5000
+      |
+      | if unavailable
+      v
+Try Directory 5010
+      |
+      | if unavailable
+      v
+Try Directory 5020
+      |
+      | if all unavailable
+      v
+Return clear error
+```
+
+Important note:
+
+```text
+Directory Server 5000/5010/5020 are Flask service replicas.
+Directory MySQL DB 3310 is the database used by all Directory replicas.
+```
+
+If only `Directory 5000` is killed, the system can still query/move users through `5010` or `5020`.  
+If MySQL Directory DB port `3310` is down, then all Directory replicas cannot read the mapping table.
 
 ---
 
 ## 4. Fragmentation Strategy
 
-The global collection `Users` is horizontally fragmented by the `Region` attribute:
+The global user collection is horizontally fragmented by the `region` attribute:
 
 ```text
-F_NA   = σ Region = 'NA'   (Users)
-F_EU   = σ Region = 'EU'   (Users)
-F_ASIA = σ Region = 'ASIA' (Users)
+F_NA   = σ region = 'NA'   (Users)
+F_EU   = σ region = 'EU'   (Users)
+F_ASIA = σ region = 'ASIA' (Users)
 ```
-
-The fragmentation satisfies:
 
 | Property | Explanation |
 |---|---|
-| Completeness | Every generated user belongs to exactly one regional fragment |
-| Disjointness | A user is stored in only one regional node at a time |
-| Reconstructability | The global user collection can be reconstructed by unioning `users_na`, `users_eu`, and `users_asia` |
+| Completeness | Every user belongs to one regional fragment |
+| Disjointness | Each user has one active copy in exactly one regional node |
+| Reconstructability | The global collection can be reconstructed by unioning `node_na_db.users`, `node_eu_db.users`, and `node_asia_db.users` |
+| Location transparency | The client retrieves users by `OID` through Directory lookup |
 
 ---
 
@@ -97,53 +143,42 @@ The fragmentation satisfies:
 | Technology | Purpose |
 |---|---|
 | Python 3.10+ | Main programming language |
-| Flask | REST API for Directory Server, Regional Nodes, and Demo UI |
-| requests | HTTP communication from `client.py` and `demo_ui.py` backend |
+| Flask | REST APIs for Directory Servers, Regional Nodes, and Demo UI |
+| requests | HTTP communication between client/UI and services |
 | Faker | Fake social profile data generation |
-| UUID | Global Object Identifier generation |
-| MySQL | Persistent storage for Directory and Regional Nodes |
-| mysql-connector-python | Python connector used to access MySQL |
+| UUID | Global OID generation |
+| MySQL 8.0 | Persistent storage |
+| Docker Compose | Runs four MySQL containers as separate database servers |
+| mysql-connector-python | Python connector for MySQL |
 
 ---
 
-## 6. MySQL Database Design
+## 6. Database Design
 
-Database name:
+### 6.1. Directory database server - port 3310
+
+Database:
 
 ```sql
-distributed_social_profile
+directory_db
 ```
 
-Tables:
-
-| Table | Purpose |
-|---|---|
-| `directory` | Stores global mapping `OID -> Region` |
-| `users_na` | Stores User objects in NA fragment |
-| `users_eu` | Stores User objects in EU fragment |
-| `users_asia` | Stores User objects in ASIA fragment |
-
-Suggested schema:
+Table:
 
 ```sql
-CREATE DATABASE IF NOT EXISTS distributed_social_profile
-CHARACTER SET utf8mb4
-COLLATE utf8mb4_unicode_ci;
-
-USE distributed_social_profile;
-
-DROP TABLE IF EXISTS directory;
-DROP TABLE IF EXISTS users_na;
-DROP TABLE IF EXISTS users_eu;
-DROP TABLE IF EXISTS users_asia;
-
 CREATE TABLE directory (
     oid VARCHAR(36) PRIMARY KEY,
     region ENUM('NA', 'EU', 'ASIA') NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
+```
 
-CREATE TABLE users_na (
+### 6.2. Regional database servers - ports 3311, 3312, 3313
+
+Each regional database has the same table structure:
+
+```sql
+CREATE TABLE users (
     oid VARCHAR(36) PRIMARY KEY,
     username VARCHAR(100) NOT NULL,
     bio TEXT,
@@ -152,10 +187,13 @@ CREATE TABLE users_na (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
-
-CREATE TABLE users_eu LIKE users_na;
-CREATE TABLE users_asia LIKE users_na;
 ```
+
+| Region | MySQL port | Database | Table |
+|---|---:|---|---|
+| NA | `3311` | `node_na_db` | `users` |
+| EU | `3312` | `node_eu_db` | `users` |
+| ASIA | `3313` | `node_asia_db` | `users` |
 
 ---
 
@@ -164,16 +202,22 @@ CREATE TABLE users_asia LIKE users_na;
 ```text
 distributed-social-profile/
 │
-├── db.py                     # MySQL connection helper
-├── schema.sql                # MySQL database/table creation script
-├── directory_server.py       # Directory Server: OID -> Region mapping
-├── regional_node.py          # Regional Node program used by NA, EU, and ASIA
-├── generate_data.py          # Generates sample users and inserts them into MySQL
-├── demo_ui.py                # Recommended web UI for final demo video
-├── client.py                 # Backup terminal client: query, move, failure demo
-├── requirements.txt          # Required Python libraries
-├── README.md                 # Project running instructions
-└── .gitignore                # Excludes .venv, __pycache__, IDE files, etc.
+├── db.py                         # Multi-MySQL connection helper
+├── docker-compose.yml            # Four MySQL containers: directory, NA, EU, ASIA
+├── directory_server.py           # Directory Server replica: OID -> Region
+├── regional_node.py              # Regional Node server for NA/EU/ASIA
+├── generate_data.py              # Generates 300 users and inserts into distributed MySQL servers
+├── demo_ui.py                    # Recommended web UI for demo
+├── client.py                     # Backup terminal client
+├── requirements.txt              # Python dependencies
+├── README.md                     # Project documentation
+├── sql/                          # Optional SQL scripts for each DB server
+│   ├── 01_directory_db_3310.sql
+│   ├── 02_node_na_db_3311.sql
+│   ├── 03_node_eu_db_3312.sql
+│   ├── 04_node_asia_db_3313.sql
+│   └── schema_multi_mysql_servers.sql
+└── .gitignore
 ```
 
 This version no longer depends on local JSON files such as `directory.json` or `node_NA.json`.
@@ -182,18 +226,26 @@ This version no longer depends on local JSON files such as `directory.json` or `
 
 ## 8. Installation
 
-### Requirements
+### 8.1. Requirements
 
 - Python 3.10 or newer
 - pip
-- MySQL Server
+- Docker Desktop
 - MySQL Workbench, optional but recommended
-- 5 terminals or 5 PyCharm run configurations
+- PyCharm or PowerShell terminals
 
-### Install dependencies
+### 8.2. Install Python dependencies
 
-```bash
-pip install -r requirements.txt
+Recommended command:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install Flask requests Faker mysql-connector-python
+```
+
+Or:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Recommended `requirements.txt`:
@@ -207,70 +259,55 @@ mysql-connector-python==8.4.0
 
 ---
 
-## 9. MySQL Setup
+## 9. Docker MySQL Setup
 
-### Step 1: Create database and tables
+### 9.1. Start MySQL containers
 
-Run `schema.sql` in MySQL Workbench, or run:
-
-```bash
-mysql -u root -p < schema.sql
-```
-
-### Step 2: Configure MySQL password
-
-If your MySQL root password is `123456`, run in PowerShell:
+Run in the project folder:
 
 ```powershell
-$env:MYSQL_PASSWORD="123456"
+docker compose up -d
 ```
 
-The project can also read MySQL configuration from environment variables:
+Check containers:
 
-| Variable | Example |
-|---|---|
-| `MYSQL_HOST` | `127.0.0.1` |
-| `MYSQL_PORT` | `3306` |
-| `MYSQL_USER` | `root` |
-| `MYSQL_PASSWORD` | `123456` |
-| `MYSQL_DATABASE` | `distributed_social_profile` |
+```powershell
+docker ps
+```
 
-If you run the project from PyCharm, add these variables in **Run/Debug Configurations → Environment variables**.
-
-### Step 3: Test database connection
-
-Start the Directory Server and open:
+Expected containers:
 
 ```text
-http://127.0.0.1:5000/test-db
+mysql_directory   3310->3306
+mysql_na          3311->3306
+mysql_eu          3312->3306
+mysql_asia        3313->3306
 ```
 
-Expected result:
+### 9.2. Check database ports
 
-```json
-{
-  "status": "ok",
-  "database": "distributed_social_profile",
-  "directory_count": 300
-}
+```powershell
+netstat -ano | findstr :3310
+netstat -ano | findstr :3311
+netstat -ano | findstr :3312
+netstat -ano | findstr :3313
 ```
 
----
+All four ports should be `LISTENING`.
 
-## 10. How to Run the System
 
-Run all commands in the project folder.
+## 10. Data Generation and Data Verification
 
-### Step 1: Generate sample data into MySQL
+### 10.1. Generate sample data
 
-```bash
-python generate_data.py
+```powershell
+.\.venv\Scripts\python.exe generate_data.py
 ```
 
 Expected result:
 
 ```text
-Generated 300 users into MySQL
+Generated 300 users into distributed MySQL servers
 - NA: 100 users
 - EU: 100 users
 - ASIA: 100 users
@@ -279,54 +316,109 @@ Generated 300 users into MySQL
 This inserts:
 
 ```text
-directory: 300 rows
-users_na: 100 rows
-users_eu: 100 rows
-users_asia: 100 rows
+directory_db.directory = 300 rows
+node_na_db.users       = 100 rows
+node_eu_db.users       = 100 rows
+node_asia_db.users     = 100 rows
 ```
 
-### Step 2: Start the Directory Server
+### 10.2. Verify generated data
 
-Terminal 1:
+After running `generate_data.py`, verify the row counts in MySQL Workbench or through SQL.
 
-```bash
-python directory_server.py
+Directory database, port `3310`:
+
+```sql
+USE directory_db;
+
+SELECT COUNT(*) AS total_directory
+FROM directory;
+
+SELECT region, COUNT(*) AS total
+FROM directory
+GROUP BY region;
 ```
 
-Expected URLs:
+Expected result:
 
 ```text
-http://127.0.0.1:5000/health
-http://127.0.0.1:5000/test-db
-http://127.0.0.1:5000/all
+total_directory = 300
+
+NA    100
+EU    100
+ASIA  100
 ```
 
-### Step 3: Start the Regional Nodes
+Regional database servers:
 
-Terminal 2:
+```sql
+-- Port 3311
+USE node_na_db;
+SELECT COUNT(*) AS total_na FROM users;
 
-```bash
-python regional_node.py NA 5001
+-- Port 3312
+USE node_eu_db;
+SELECT COUNT(*) AS total_eu FROM users;
+
+-- Port 3313
+USE node_asia_db;
+SELECT COUNT(*) AS total_asia FROM users;
 ```
 
-Terminal 3:
+Expected result:
 
-```bash
-python regional_node.py EU 5002
+```text
+node_na_db.users    = 100
+node_eu_db.users    = 100
+node_asia_db.users  = 100
 ```
 
-Terminal 4:
+If the Directory mapping and node data become inconsistent during testing, regenerate the sample data:
 
-```bash
-python regional_node.py ASIA 5003
+```powershell
+.\.venv\Scripts\python.exe generate_data.py
 ```
 
-### Step 4: Run the Demo UI - recommended for final video
+Then refresh the Demo UI with `Ctrl + F5`.
 
-Terminal 5:
+---
 
-```bash
-python demo_ui.py
+## 11. How to Run the System
+
+Run each service in a separate PowerShell window or separate PyCharm Run configuration.
+
+### 11.1. Directory replicas
+
+```powershell
+.\.venv\Scripts\python.exe directory_server.py 5000
+```
+
+```powershell
+.\.venv\Scripts\python.exe directory_server.py 5010
+```
+
+```powershell
+.\.venv\Scripts\python.exe directory_server.py 5020
+```
+
+### 11.2. Regional nodes
+
+```powershell
+.\.venv\Scripts\python.exe regional_node.py NA 5001
+```
+
+```powershell
+.\.venv\Scripts\python.exe regional_node.py EU 5002
+```
+
+```powershell
+.\.venv\Scripts\python.exe regional_node.py ASIA 5003
+```
+
+### 11.3. Demo UI
+
+```powershell
+.\.venv\Scripts\python.exe demo_ui.py
 ```
 
 Open browser:
@@ -335,75 +427,90 @@ Open browser:
 http://127.0.0.1:8000
 ```
 
-The Demo UI supports:
-
-| Feature | Purpose |
-|---|---|
-| System Health | Show Directory, NA, EU, ASIA as ALIVE/DOWN |
-| Directory Mapping Preview | Show sample `OID -> Region` mappings from MySQL |
-| Query User by OID | Retrieve User object using only OID |
-| Move User to Another Region | Move object while keeping the same OID |
-| Create User Object Manually | Create a new User object with duplicate OID checking |
-| Kill Selected Node | Simulate Regional Node failure |
-| Restart Selected Node | Restart a killed node |
-| Generate 300 Users | Recreate sample data in MySQL |
-
-### Optional: run the terminal client backup
-
-`client.py` is kept as a backup terminal client. The final video should use `demo_ui.py` because it is easier to view and explain.
-
-```bash
-python client.py
-```
-
----
-
-## 11. PyCharm Run Order
-
-When running in PyCharm, run these files in order:
+Then press:
 
 ```text
-1. generate_data.py        -> runs once and exits
-2. directory_server.py     -> keep running
-3. regional_node.py NA 5001    -> keep running
-4. regional_node.py EU 5002    -> keep running
-5. regional_node.py ASIA 5003  -> keep running
-6. demo_ui.py             -> keep running
+Ctrl + F5
 ```
 
-For `regional_node.py`, create three run configurations:
+Expected status:
 
-| Configuration name | Script path | Script parameters |
-|---|---|---|
-| `node_NA` | `regional_node.py` | `NA 5001` |
-| `node_EU` | `regional_node.py` | `EU 5002` |
-| `node_ASIA` | `regional_node.py` | `ASIA 5003` |
+```text
+Directory 5000: ALIVE
+Directory 5010: ALIVE
+Directory 5020: ALIVE
+NA: ALIVE
+EU: ALIVE
+ASIA: ALIVE
+Total OIDs: 300
+```
 
 ---
 
-## 12. API Endpoints
+## 12. PyCharm Run Configurations
 
-### Directory Server - Port 5000
+Create these Python Run Configurations.
+
+| Configuration name | Script path | Parameters |
+|---|---|---|
+| `directory_5000` | `directory_server.py` | `5000` |
+| `directory_5010` | `directory_server.py` | `5010` |
+| `directory_5020` | `directory_server.py` | `5020` |
+| `node_na` | `regional_node.py` | `NA 5001` |
+| `node_eu` | `regional_node.py` | `EU 5002` |
+| `node_asia` | `regional_node.py` | `ASIA 5003` |
+| `demo_ui` | `demo_ui.py` | empty |
+
+Recommended interpreter:
+
+```text
+C:\BT CSDLPT\Đồ án cuối kì CTDLPT\distributed-social-profile\.venv\Scripts\python.exe
+```
+
+Working directory for all configurations:
+
+```text
+C:\BT CSDLPT\Đồ án cuối kì CTDLPT\distributed-social-profile
+```
+
+Run order:
+
+```text
+1. directory_5000
+2. directory_5010
+3. directory_5020
+4. node_na
+5. node_eu
+6. node_asia
+7. demo_ui
+```
+
+---
+
+## 13. API Endpoints
+
+### 13.1. Directory Servers - ports 5000, 5010, 5020
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | `/health` | Check whether Directory Server is alive |
+| GET | `/` | Service information |
+| GET | `/health` | Check whether Directory Server process is alive |
 | GET | `/test-db` | Test MySQL connection and count Directory rows |
-| GET | `/lookup/<oid>` | Find the current region of an OID |
+| GET | `/lookup/<oid>` | Find current region of an OID |
 | GET | `/all` | Return all `OID -> Region` mappings |
 | POST | `/register` | Register a new OID and region |
-| PUT | `/update` | Update the current region of an OID |
+| PUT | `/update` | Update current region of an OID |
 
-### Regional Nodes - Ports 5001, 5002, 5003
+### 13.2. Regional Nodes - ports 5001, 5002, 5003
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | `/health` | Check whether the node is alive |
+| GET | `/health` | Check node and its DB connection |
 | GET | `/user/<oid>` | Get a user object from the current regional node |
 | POST | `/user` | Create or receive a moved user object |
 | DELETE | `/user/<oid>` | Delete a user object from the current regional node |
 
-### Demo UI - Port 8000
+### 13.3. Demo UI - port 8000
 
 | Method | Endpoint | Description |
 |---|---|---|
@@ -412,98 +519,99 @@ For `regional_node.py`, create three run configurations:
 | POST | `/api/query` | Query user by OID |
 | POST | `/api/move` | Move user to another region |
 | POST | `/api/create-user` | Manually create a new User object |
-| POST | `/api/generate-data` | Regenerate sample data in MySQL |
-| POST | `/api/kill-node` | Kill selected regional node |
-| POST | `/api/start-node` | Restart selected regional node |
+| POST | `/api/generate-data` | Regenerate sample data |
+| POST | `/api/kill-node` | Kill selected service |
+| POST | `/api/start-node` | Restart selected service |
 
 ---
 
-## 13. Main Features
+## 14. Main Features
 
-### 13.1. Query User by OID
+### 14.1. Query User by OID
 
-The user only provides an `OID`. The system performs:
-
-```text
-Client/Demo UI -> Directory Server: lookup(OID)
-Directory Server -> Client/Demo UI: Region
-Client/Demo UI -> Regional Node: get user by OID
-Regional Node -> Client/Demo UI: User object
-```
-
-This proves **location transparency** because the client does not need to know where the object is physically stored.
-
-### 13.2. Move User Between Regions
-
-When moving a user from one region to another, the system keeps the same `OID`.
-
-Safe order:
+Flow:
 
 ```text
-1. Lookup current region by OID
-2. Fetch user object from old region
-3. Insert the same object into the new region with the same OID
-4. Update Directory Server: OID -> new region
-5. Delete the old copy from the old region
+1. Client enters OID.
+2. Demo UI asks Directory replica for current region.
+3. Directory returns NA/EU/ASIA.
+4. Demo UI calls the corresponding Regional Node.
+5. Regional Node returns the User object.
 ```
 
-If the target node is down, the insert step fails and the old copy is not deleted.
+This proves **location transparency** because the client only needs the OID.
 
-### 13.3. Create User Object Manually
+### 14.2. Move User Between Regions
 
-The Demo UI supports manual object creation.
+Safe move order:
+
+```text
+1. Lookup current region by OID.
+2. Fetch user object from old region.
+3. Insert same OID into new region.
+4. Update Directory: OID -> new region.
+5. Delete old copy from old region.
+```
+
+If Directory update fails after inserting the new copy, the system rolls back by deleting the new copy.
+
+### 14.3. Create User Object Manually
 
 Flow:
 
 ```text
 1. User enters or generates an OID.
-2. User enters username, bio, region, and interests.
-3. System checks Directory Server to detect duplicate OID.
-4. If OID already exists, the system rejects the request.
-5. If OID is new, the user object is inserted into the chosen Regional Node.
-6. Directory Server registers the mapping OID -> Region.
-7. The new user can be queried by OID.
+2. System checks Directory to detect duplicate OID.
+3. If OID exists, creation is rejected.
+4. If OID is new, object is inserted into selected Regional Node.
+5. Directory registers OID -> Region.
+6. The new object becomes queryable by OID.
 ```
 
-Duplicate OID case:
+### 14.4. Directory Server Failure
+
+If `Directory 5000` is killed:
 
 ```text
-If OID already exists in Directory:
-- Do not insert a new object.
-- Do not overwrite the old object.
-- Return a clear Duplicate OID error.
+1. Demo UI/client tries Directory 5000 first.
+2. Since 5000 is down, it automatically tries 5010.
+3. If 5010 is also down, it tries 5020.
+4. Query/move still works if at least one Directory replica is alive.
 ```
 
-### 13.4. Failure Handling
+If all Directory replicas are down:
 
-| Failure scenario | Expected result |
-|---|---|
-| Kill Node B / EU while querying a user in EU | UI/client retries and reports that EU is unavailable; system does not crash |
-| Restart Node EU | Query works again using the same OID |
-| Target node down during move | Insert into new node fails; Directory is not updated; old copy remains in old region |
-| Directory inconsistency | Client may call the wrong node, proving the importance of correct OID mapping |
-| MySQL connection failure | API returns a clear database connection error instead of silently crashing |
+```text
+The system cannot lookup OID -> Region and returns a clear error.
+```
+
+### 14.5. Regional Node Failure
+
+If a Regional Node is killed:
+
+```text
+1. Directory can still locate the OID.
+2. Demo UI tries to fetch from the target regional node.
+3. If the node is down, the system retries and then reports a clear error.
+4. Other regions remain available.
+```
 
 ---
 
-## 14. Final Video Proof Script - Demo UI
-
-Demo videos are available here:
-
-```text
-https://drive.google.com/drive/folders/1b3EslPuIPdATtPhCZcRrSOGvladfWW7O?usp=sharing
-```
+## 15. Demo Script for Final Video
 
 ### Part 1: Start all services
 
 Show these running services:
 
 ```text
-Terminal 1: Directory Server - port 5000
-Terminal 2: Node NA - port 5001
-Terminal 3: Node EU - port 5002
-Terminal 4: Node ASIA - port 5003
-Terminal 5: Demo UI - port 8000
+Directory 5000
+Directory 5010
+Directory 5020
+Node NA 5001
+Node EU 5002
+Node ASIA 5003
+Demo UI 8000
 ```
 
 ### Part 2: System Health
@@ -514,112 +622,149 @@ Open:
 http://127.0.0.1:8000
 ```
 
-Click **Refresh** and show:
+Click **Refresh** and show all services are `ALIVE`.
 
-```text
-Directory: ALIVE
-NA: ALIVE
-EU: ALIVE
-ASIA: ALIVE
-```
+### Part 3: Normal Query
 
-### Part 3: Normal query by OID
-
-1. In **Query User by OID**, choose or type an OID.
+1. Select or type an OID.
 2. Click **Query User**.
-3. Show Execution Steps: `Client receives OID -> Directory mapping -> Regional Node returned object`.
-4. Explain that the client only needs OID.
+3. Show execution steps:
+   ```text
+   Client receives OID -> Directory mapping -> Regional Node returned object
+   ```
+4. Explain that the client only knows the OID.
 
-### Part 4: Move user and prove OID invariance
+### Part 4: Move User
 
-1. In **Move User to Another Region**, choose or type an OID.
-2. Read the current region shown by Directory.
+1. Select an OID.
+2. Observe current region.
 3. Choose a different target region.
 4. Click **Move User**.
-5. Show that the same OID appears after move.
+5. Show that the same OID is returned after move.
 
-### Part 5: Create user object manually
+### Part 5: Manual Create and Duplicate OID
 
-1. Scroll to **Create User Object Manually**.
-2. Click **Generate UUID** or enter a custom OID.
-3. Enter username, bio, region, and interests.
-4. Click **Create User Object**.
-5. Show that `Total OIDs` increases by 1.
-6. Copy the same OID and create again.
-7. Show that the system reports a duplicate OID error.
+1. Click **Generate UUID**.
+2. Enter username, bio, region, interests.
+3. Click **Create User Object**.
+4. Show Directory count increases.
+5. Reuse the same OID.
+6. Show duplicate OID error.
 
-### Part 6: Kill Node B / EU failure proof
+### Part 6: Directory 5000 Failure
 
-1. Choose Node EU in the failure section.
-2. Click **Kill Selected Node**.
-3. Click **Refresh** and show EU becomes `DOWN`.
-4. Query an OID located in EU.
-5. Show controlled error instead of crash.
-6. Click **Restart Selected Node** and show EU becomes `ALIVE` again.
+1. Select `Directory 5000`.
+2. Click **Kill Selected Service**.
+3. Click **Refresh**.
+4. Show `Directory 5000 = DOWN`, while `5010` or `5020` is still `ALIVE`.
+5. Query any OID.
+6. Explain fallback:
+   ```text
+   5000 failed -> 5010/5020 handled lookup
+   ```
 
-### Part 7: Target node down during move
+### Part 7: Node Failure
 
-1. Select a user currently in NA.
-2. Kill Node EU.
-3. Try to move the NA user to EU.
-4. Show that move fails because target node is down.
-5. Explain that old copy remains in NA and Directory is not updated.
-
----
-
-## 15. Success Metrics
-
-| Metric | Measurement |
-|---|---|
-| Lookup time | Time from client request to returned user object |
-| Move time | Time for copying object, updating Directory, and deleting old copy |
-| Correctness after move | Querying the same OID after move must return the same user identity |
-| Create correctness | Creating a new user increases Directory count and rejects duplicate OID |
-| Failure behavior | UI/client must not crash when a Regional Node is killed |
-
-Expected correctness result:
-
-```text
-OID before move == OID after move
-```
-
-Expected duplicate OID result:
-
-```text
-Duplicate OID is rejected and old object is not overwritten.
-```
+1. Select `Node EU`.
+2. Click **Kill Selected Service**.
+3. Query an OID located in EU.
+4. Show controlled error.
+5. Restart Node EU.
+6. Query again and show recovery.
 
 ---
 
-## 16. Known Limitations
+## 16. Troubleshooting
+
+### 16.1. Directory preview is empty but Directory Server is ALIVE
+
+Check if MySQL Directory DB is running:
+
+```powershell
+netstat -ano | findstr :3310
+```
+
+If port `3310` is down:
+
+```powershell
+docker compose up -d
+```
+
+
+### 16.2. Kill Directory 5000 also kills database
+
+Do not kill the Docker proxy PID shown by `netstat`, because Docker may own multiple forwarded ports.
+
+Correct way:
+
+```text
+Use the Demo UI Kill Selected Service for Flask services only.
+Do not manually taskkill Docker proxy PID.
+```
+
+### 16.3. OID exists in Directory but user is not found in node
+
+This means the Directory table and the regional node databases are not synchronized.
+
+Recommended fix for this demo project:
+
+```powershell
+.\.venv\Scripts\python.exe generate_data.py
+```
+
+Then refresh the Demo UI with:
+
+```text
+Ctrl + F5
+```
+
+You can also verify manually in MySQL Workbench:
+
+```sql
+-- Directory DB, port 3310
+USE directory_db;
+SELECT *
+FROM directory
+WHERE oid = 'PASTE_OID_HERE';
+
+-- Correct regional DB, for example ASIA on port 3313
+USE node_asia_db;
+SELECT *
+FROM users
+WHERE oid = 'PASTE_OID_HERE';
+```
+
+
+## 17. Known Limitations
 
 | Limitation | Explanation |
 |---|---|
-| Centralized Directory Server | Directory is a single point of failure |
-| Local MySQL simulation | The project uses one local MySQL server with separate tables to simulate regional storage |
-| No full 2PC | Move is a safe demo-level migration flow, not a complete distributed transaction protocol |
-| No replication | Each user has one active copy; if the node is down, that user is temporarily unavailable |
-| No authentication | APIs are open for demonstration purposes |
+| Directory DB is still centralized | Directory Server is replicated, but all replicas use the same MySQL `directory_db` on port `3310` |
+| Database containers are on one physical machine | Multiple MySQL containers simulate multiple database servers for local demo |
+| No full 2PC | Move uses a safe demo-level flow, not a complete distributed transaction protocol |
+| No object replication across regional nodes | Each user has one active copy |
+| No authentication | APIs are open for demonstration |
+| No production service manager | Services are started manually through PyCharm/PowerShell |
 
 Future improvements:
 
-- Replicate Directory Server.
-- Use separate MySQL instances for NA, EU, and ASIA instead of separate tables.
-- Add logging/recovery.
-- Implement a real distributed commit protocol such as 2PC.
-- Add authentication and access control.
-- Add indexes, backup, and restore strategy for production deployment.
+- Add MySQL replication for Directory DB.
+- Deploy each MySQL server to a separate machine or VM.
+- Add distributed transaction protocol such as 2PC.
+- Add durable logs and recovery procedure.
+- Add authentication and authorization.
+- Add monitoring and automated service restart.
 
 ---
 
-## 17. References
+## 18. References
 
 - Özsu, M. T., & Valduriez, P. (2020). *Principles of Distributed Database Systems* (4th ed.). Springer.
-- Relevant theory: object identity, logical OID, horizontal fragmentation, location transparency, network cost, serialization/rehydration, garbage collection, and failure handling.
+- Concepts: object identity, horizontal fragmentation, location transparency, directory-based lookup, migration, failure handling, and replica fallback.
 
 ---
 
-## 18. Contact
+## 19. Contact
 
 **Student:** Võ Văn Hoàng  
 **Student ID:** N23DCCN090  

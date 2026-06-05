@@ -1,0 +1,50 @@
+services:
+  mysql_directory:
+    image: mysql:8.0
+    container_name: mysql_directory
+    ports:
+      - "3310:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: directory_db
+    volumes:
+      - mysql_directory_data:/var/lib/mysql
+
+  mysql_na:
+    image: mysql:8.0
+    container_name: mysql_na
+    ports:
+      - "3311:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: node_na_db
+    volumes:
+      - mysql_na_data:/var/lib/mysql
+
+  mysql_eu:
+    image: mysql:8.0
+    container_name: mysql_eu
+    ports:
+      - "3312:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: node_eu_db
+    volumes:
+      - mysql_eu_data:/var/lib/mysql
+
+  mysql_asia:
+    image: mysql:8.0
+    container_name: mysql_asia
+    ports:
+      - "3313:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: node_asia_db
+    volumes:
+      - mysql_asia_data:/var/lib/mysql
+
+volumes:
+  mysql_directory_data:
+  mysql_na_data:
+  mysql_eu_data:
+  mysql_asia_data:

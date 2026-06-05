@@ -1,27 +1,34 @@
 import os
 import sys
 from flask import Flask, request, jsonify
-from db import get_connection, VALID_REGIONS
+from db import get_directory_connection, get_directory_db_config, VALID_REGIONS
 
 # ============================================================
-# DIRECTORY SERVER - MYSQL VERSION WITH REPLICA SUPPORT
+# DIRECTORY SERVER - MULTI MYSQL SERVER VERSION
+# WITH DIRECTORY REPLICA SUPPORT
 #
 # Vai trò:
 #   - Directory Server không lưu User object đầy đủ.
-#   - Nó chỉ lưu mapping: OID -> Region.
+#   - Nó chỉ lưu metadata/mapping: OID -> Region.
 #   - Ví dụ: OID abc-123 đang nằm ở region EU.
 #
-# Bảng MySQL dùng:
-#   - directory(oid, region, updated_at)
+# Database server dùng riêng:
+#   - MySQL Server: 127.0.0.1:3310
+#   - Database: directory_db
+#   - Table: directory
 #
-# Có thể chạy nhiều Directory Server cùng lúc:
+# Chạy nhiều Directory Server process:
 #   python directory_server.py 5000
 #   python directory_server.py 5010
 #   python directory_server.py 5020
 #
-# Tất cả Directory Server đều dùng chung bảng MySQL directory.
-# Vì vậy nếu một Directory Server process chết, client có thể dùng
-# Directory Server replica khác để tiếp tục lookup OID.
+# Tất cả Directory Server process cùng kết nối tới Directory DB Server.
+# Nếu một process chết, Demo UI/client có thể fallback sang process khác.
+#
+# Lưu ý:
+#   - Cách này khắc phục lỗi Directory Server process chết.
+#   - Nếu MySQL Directory DB Server port 3310 chết thì cả 3 Directory Server
+#     đều không đọc được bảng directory.
 # ============================================================
 
 app = Flask(__name__)
@@ -33,10 +40,6 @@ app = Flask(__name__)
 PORT = int(os.getenv("DIRECTORY_PORT", sys.argv[1] if len(sys.argv) > 1 else 5000))
 
 # INSTANCE_NAME dùng để phân biệt các Directory Server replica.
-# Ví dụ:
-#   directory-5000
-#   directory-5010
-#   directory-5020
 INSTANCE_NAME = os.getenv("DIRECTORY_NAME", f"directory-{PORT}")
 
 
@@ -44,10 +47,9 @@ def close_db(conn=None, cursor=None):
     """
     Đóng cursor và connection MySQL an toàn.
 
-    Vì sao cần hàm này?
-    - Sau mỗi lần query MySQL, ta nên đóng cursor và connection.
-    - Nếu không đóng, chương trình có thể giữ nhiều kết nối dư thừa.
-    - Hàm này được gọi trong finally để đảm bảo dù thành công hay lỗi vẫn đóng DB.
+    Hàm này được gọi trong finally để đảm bảo:
+        - thành công cũng đóng DB,
+        - lỗi cũng đóng DB.
     """
     try:
         if cursor is not None:
@@ -57,15 +59,43 @@ def close_db(conn=None, cursor=None):
             conn.close()
 
 
+def ensure_directory_table():
+    """
+    Tạo bảng directory nếu chưa tồn tại.
+
+    Hàm này giúp Directory Server chạy được ngay cả khi database mới tạo
+    nhưng chưa chạy generate_data.py.
+    """
+    conn = None
+    cursor = None
+
+    try:
+        conn = get_directory_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS directory (
+                oid VARCHAR(36) PRIMARY KEY,
+                region ENUM('NA', 'EU', 'ASIA') NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    ON UPDATE CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        close_db(conn, cursor)
+
+
 @app.errorhandler(Exception)
 def handle_unexpected_error(exc):
     """
-    Bắt các lỗi chưa được xử lý trong Flask.
+    Bắt lỗi chưa được xử lý trong Flask.
 
     Mục đích:
-    - Tránh việc trình duyệt hiện trang trắng Internal Server Error dạng HTML.
-    - Trả lỗi dạng JSON để dễ debug.
-    - Kèm theo tên instance và port để biết lỗi xảy ra ở Directory replica nào.
+        - Không hiện trang HTML Internal Server Error.
+        - Trả JSON để dễ debug.
+        - Cho biết lỗi xảy ra ở Directory instance nào.
     """
     print("UNEXPECTED ERROR:", repr(exc))
 
@@ -73,7 +103,8 @@ def handle_unexpected_error(exc):
         "error": str(exc),
         "type": type(exc).__name__,
         "directory_instance": INSTANCE_NAME,
-        "port": PORT
+        "port": PORT,
+        "database_server": get_directory_db_config(),
     }), 500
 
 
@@ -82,23 +113,17 @@ def index():
     """
     API trang chủ của Directory Server.
 
-    Khi mở:
-        http://127.0.0.1:5000/
-
-    Server sẽ trả thông tin tổng quan:
-    - Server còn sống.
-    - Đang dùng MySQL.
-    - Port hiện tại.
-    - Các API đang hỗ trợ.
+    Dùng để xem nhanh server đang chạy port nào,
+    instance nào, dùng database server nào.
     """
     return jsonify({
         "service": "Directory Server",
         "instance": INSTANCE_NAME,
         "status": "alive",
-        "storage": "mysql",
-        "port": PORT,
         "role": "directory_replica",
-        "shared_table": "directory",
+        "port": PORT,
+        "storage": "distributed_mysql_server",
+        "database_server": get_directory_db_config(),
         "available_apis": [
             "GET /health",
             "GET /test-db",
@@ -113,49 +138,63 @@ def index():
 @app.route("/health", methods=["GET"])
 def health():
     """
-    API kiểm tra Directory Server có đang sống không.
+    API kiểm tra Directory Server process còn sống không.
 
-    Demo UI dùng API này để hiển thị:
-        Directory: ALIVE
-
-    Nếu chạy nhiều Directory Server, response sẽ cho biết
-    request đang đi vào instance nào và port nào.
+    Lưu ý:
+        - API này kiểm tra process Flask alive.
+        - database_status cho biết có kết nối được Directory DB không.
     """
+    db_status = "unknown"
+    db_error = None
+    conn = None
+    cursor = None
+
+    try:
+        conn = get_directory_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+        db_status = "ok"
+    except Exception as exc:
+        db_status = "error"
+        db_error = str(exc)
+    finally:
+        close_db(conn, cursor)
+
     return jsonify({
         "status": "alive",
         "service": "directory",
         "instance": INSTANCE_NAME,
-        "storage": "mysql",
-        "port": PORT
+        "port": PORT,
+        "storage": "distributed_mysql_server",
+        "database_status": db_status,
+        "database_error": db_error,
+        "database_server": get_directory_db_config(),
     })
 
 
 @app.route("/test-db", methods=["GET"])
 def test_db():
     """
-    API kiểm tra kết nối MySQL.
+    API kiểm tra kết nối Directory DB.
 
     Chức năng:
-    1. Kết nối tới MySQL.
-    2. Kiểm tra đang dùng database nào.
-    3. Đếm số dòng trong bảng directory.
-    4. Trả kết quả về cho client.
-
-    Dùng để debug khi UI không hiện OID.
-    Nếu directory_count = 300 nghĩa là bảng directory đã có 300 OID.
+        1. Kết nối tới MySQL Server port 3310.
+        2. Kiểm tra database hiện tại.
+        3. Đếm số dòng trong bảng directory.
     """
     conn = None
     cursor = None
 
     try:
-        conn = get_connection()
+        ensure_directory_table()
+
+        conn = get_directory_connection()
         cursor = conn.cursor()
 
-        # Kiểm tra tên database đang kết nối.
         cursor.execute("SELECT DATABASE()")
         database_name = cursor.fetchone()[0]
 
-        # Đếm số OID trong bảng directory.
         cursor.execute("SELECT COUNT(*) FROM directory")
         total_directory = cursor.fetchone()[0]
 
@@ -164,7 +203,8 @@ def test_db():
             "database": database_name,
             "directory_count": int(total_directory),
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
+            "database_server": get_directory_db_config(),
         })
 
     except Exception as exc:
@@ -173,7 +213,8 @@ def test_db():
             "error": str(exc),
             "type": type(exc).__name__,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
+            "database_server": get_directory_db_config(),
         }), 500
 
     finally:
@@ -185,38 +226,24 @@ def get_all_directory():
     """
     API lấy toàn bộ mapping OID -> Region.
 
-    Demo UI dùng API này để hiển thị phần:
-        Directory Mapping Preview
+    Demo UI dùng API này để hiển thị Directory Mapping Preview.
 
-    Luồng xử lý:
-    1. Kết nối MySQL.
-    2. SELECT oid, region FROM directory.
-    3. Chuyển kết quả thành dictionary:
-        {
-            "oid1": "NA",
-            "oid2": "EU",
-            "oid3": "ASIA"
-        }
-    4. Trả về JSON cho Demo UI.
+    SQL:
+        SELECT oid, region FROM directory ORDER BY oid
     """
     conn = None
     cursor = None
 
     try:
-        conn = get_connection()
+        ensure_directory_table()
+
+        conn = get_directory_connection()
         cursor = conn.cursor()
 
         cursor.execute("SELECT oid, region FROM directory ORDER BY oid")
         rows = cursor.fetchall()
 
         directory = {}
-
-        # rows có dạng:
-        # [
-        #   ("oid-1", "NA"),
-        #   ("oid-2", "EU")
-        # ]
-        # Ta đổi thành dictionary cho Demo UI dễ dùng.
         for oid, region in rows:
             directory[str(oid)] = str(region)
 
@@ -224,7 +251,7 @@ def get_all_directory():
             "count": len(directory),
             "directory": directory,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         })
 
     except Exception as exc:
@@ -233,7 +260,7 @@ def get_all_directory():
             "error": str(exc),
             "type": type(exc).__name__,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 500
 
     finally:
@@ -245,56 +272,42 @@ def lookup(oid):
     """
     API lookup OID.
 
-    Đây là API quan trọng nhất của Directory Server.
-
     Input:
         OID
 
     Output:
         Region hiện tại của OID.
 
-    Ví dụ:
-        GET /lookup/abc-123
-
-    Nếu bảng directory có:
-        abc-123 -> EU
-
-    Thì API trả:
-        {
-            "oid": "abc-123",
-            "location": "EU"
-        }
-
-    Demo Query User by OID dùng API này trước,
-    sau đó mới gọi đúng Regional Node.
+    Đây là API quan trọng nhất để đạt location transparency.
+    Client chỉ cần OID, không cần biết object đang ở NA/EU/ASIA.
     """
     conn = None
     cursor = None
 
     try:
-        conn = get_connection()
+        ensure_directory_table()
+
+        conn = get_directory_connection()
         cursor = conn.cursor()
 
-        # Tìm region hiện tại của OID trong bảng directory.
         cursor.execute(
             "SELECT region FROM directory WHERE oid = %s",
             (oid,)
         )
         row = cursor.fetchone()
 
-        # Nếu không tìm thấy OID thì trả 404.
         if not row:
             return jsonify({
                 "error": f"OID {oid} not found",
                 "directory_instance": INSTANCE_NAME,
-                "port": PORT
+                "port": PORT,
             }), 404
 
         return jsonify({
             "oid": oid,
             "location": str(row[0]),
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         })
 
     except Exception as exc:
@@ -303,7 +316,7 @@ def lookup(oid):
             "error": str(exc),
             "type": type(exc).__name__,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 500
 
     finally:
@@ -315,27 +328,12 @@ def register():
     """
     API đăng ký OID mới vào Directory.
 
-    Dùng khi:
-    - Tạo User object thủ công trong Demo UI.
-    - User đã được insert vào Regional Node.
-    - Sau đó cần đăng ký mapping OID -> Region vào Directory.
+    Dùng khi tạo User object thủ công:
+        1. User được insert vào Regional Node.
+        2. Sau đó Demo UI gọi /register để ghi OID -> Region vào Directory.
 
-    Input JSON:
-        {
-            "oid": "...",
-            "region": "EU"
-        }
-
-    Luồng xử lý:
-    1. Kiểm tra oid và region có tồn tại không.
-    2. Kiểm tra region có hợp lệ không.
-    3. Kiểm tra OID có bị trùng trong Directory không.
-    4. Nếu chưa trùng, INSERT vào bảng directory.
-    5. Nếu trùng, trả lỗi 409 Duplicate OID.
-
-    Lý do kiểm tra duplicate:
-    - OID là định danh object.
-    - Không được tạo 2 object khác nhau cùng OID.
+    Nếu OID đã tồn tại:
+        trả 409 Duplicate OID.
     """
     data = request.get_json(silent=True) or {}
 
@@ -346,45 +344,43 @@ def register():
         return jsonify({
             "error": "oid and region are required",
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 400
 
     oid = oid.strip()
     region = region.upper().strip()
 
-    # Chỉ cho phép region thuộc NA, EU, ASIA.
     if region not in VALID_REGIONS:
         return jsonify({
             "error": f"Invalid region: {region}. Must be one of {sorted(VALID_REGIONS)}",
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 400
 
     conn = None
     cursor = None
 
     try:
-        conn = get_connection()
+        ensure_directory_table()
+
+        conn = get_directory_connection()
         cursor = conn.cursor()
 
-        # Kiểm tra OID đã tồn tại chưa.
         cursor.execute(
             "SELECT region FROM directory WHERE oid = %s",
             (oid,)
         )
         row = cursor.fetchone()
 
-        # Nếu OID đã có thì không cho register nữa.
         if row:
             return jsonify({
                 "error": f"Duplicate OID: {oid} already exists in Directory at region {row[0]}",
                 "oid": oid,
                 "current_location": row[0],
                 "directory_instance": INSTANCE_NAME,
-                "port": PORT
+                "port": PORT,
             }), 409
 
-        # Insert mapping mới: OID -> Region.
         cursor.execute(
             """
             INSERT INTO directory (oid, region)
@@ -400,11 +396,10 @@ def register():
             "oid": oid,
             "location": region,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 201
 
     except Exception as exc:
-        # Nếu insert lỗi thì rollback để không ghi dữ liệu nửa vời.
         if conn is not None:
             conn.rollback()
 
@@ -413,7 +408,7 @@ def register():
             "error": str(exc),
             "type": type(exc).__name__,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 500
 
     finally:
@@ -423,9 +418,7 @@ def register():
 @app.route("/update", methods=["PUT"])
 def update():
     """
-    API cập nhật vị trí hiện tại của OID.
-
-    Dùng khi move user từ region này sang region khác.
+    API cập nhật vị trí hiện tại của OID khi move user.
 
     Input JSON:
         {
@@ -434,23 +427,9 @@ def update():
             "expected_old_region": "NA"
         }
 
-    Ý nghĩa:
-    - oid: user cần move.
-    - new_region: region mới sau khi move.
-    - expected_old_region: region cũ mà client nghĩ là đúng.
-
-    Vì sao cần expected_old_region?
-    - Để tránh update nhầm nếu Directory đã bị thay đổi trước đó.
-    - Ví dụ client nghĩ user ở NA, nhưng Directory hiện tại đã là EU.
-    - Khi đó server trả 409 thay vì update bừa.
-
-    Luồng xử lý:
-    1. Kiểm tra input.
-    2. Kiểm tra new_region hợp lệ.
-    3. Tìm OID trong bảng directory.
-    4. So sánh old_region hiện tại với expected_old_region.
-    5. Nếu khớp thì UPDATE directory SET region = new_region.
-    6. Commit và trả kết quả.
+    expected_old_region dùng để chống update nhầm:
+        - Nếu client nghĩ object ở NA nhưng Directory hiện đã là EU,
+          server trả 409 thay vì update bừa.
     """
     data = request.get_json(silent=True) or {}
 
@@ -462,7 +441,7 @@ def update():
         return jsonify({
             "error": "oid and new_region are required",
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 400
 
     oid = oid.strip()
@@ -475,17 +454,18 @@ def update():
         return jsonify({
             "error": f"Invalid region: {new_region}. Must be one of {sorted(VALID_REGIONS)}",
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 400
 
     conn = None
     cursor = None
 
     try:
-        conn = get_connection()
+        ensure_directory_table()
+
+        conn = get_directory_connection()
         cursor = conn.cursor()
 
-        # Lấy region hiện tại của OID.
         cursor.execute(
             "SELECT region FROM directory WHERE oid = %s",
             (oid,)
@@ -497,13 +477,11 @@ def update():
                 "error": "OID not found",
                 "oid": oid,
                 "directory_instance": INSTANCE_NAME,
-                "port": PORT
+                "port": PORT,
             }), 404
 
         old_region = str(row[0])
 
-        # Nếu client truyền expected_old_region,
-        # ta kiểm tra xem Directory hiện tại có đúng như client nghĩ không.
         if expected_old_region and old_region != expected_old_region:
             return jsonify({
                 "error": "Directory changed before update",
@@ -511,10 +489,9 @@ def update():
                 "actual_old_region": old_region,
                 "expected_old_region": expected_old_region,
                 "directory_instance": INSTANCE_NAME,
-                "port": PORT
+                "port": PORT,
             }), 409
 
-        # Cập nhật mapping OID -> Region mới.
         cursor.execute(
             """
             UPDATE directory
@@ -532,7 +509,7 @@ def update():
             "old_location": old_region,
             "new_location": new_region,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         })
 
     except Exception as exc:
@@ -544,7 +521,7 @@ def update():
             "error": str(exc),
             "type": type(exc).__name__,
             "directory_instance": INSTANCE_NAME,
-            "port": PORT
+            "port": PORT,
         }), 500
 
     finally:
@@ -553,20 +530,17 @@ def update():
 
 if __name__ == "__main__":
     """
-    Điểm bắt đầu chạy server.
+    Điểm chạy server.
 
-    Ví dụ chạy:
+    Ví dụ:
         python directory_server.py 5000
         python directory_server.py 5010
         python directory_server.py 5020
-
-    Mỗi lệnh tạo một Directory Server process riêng.
-    Các process này cùng đọc/ghi bảng MySQL directory.
     """
     print(f"Directory Server running at http://localhost:{PORT}")
     print(f"Instance: {INSTANCE_NAME}")
-    print("Storage: MySQL")
-    print("Shared table: directory")
+    print("Storage: distributed MySQL server")
+    print("Directory DB:", get_directory_db_config())
     print("RUNNING FILE:", __file__)
 
     app.run(

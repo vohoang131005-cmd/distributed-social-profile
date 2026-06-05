@@ -1,5 +1,6 @@
 .venv/
 venv/
+logs/
 env/
 data/
 __pycache__/
@@ -7,3 +8,5 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+schema.sql
+schema.sql/

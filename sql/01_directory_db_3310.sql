@@ -1,0 +1,9 @@
+USE directory_db;
+
+DROP TABLE IF EXISTS directory;
+
+CREATE TABLE directory (
+    oid VARCHAR(36) PRIMARY KEY,
+    region ENUM('NA', 'EU', 'ASIA') NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);

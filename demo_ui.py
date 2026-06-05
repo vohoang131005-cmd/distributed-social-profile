@@ -8,7 +8,7 @@ import subprocess
 import requests
 
 # ============================================================
-# DEMO UI AJAX VERSION - MYSQL STORAGE - DIRECTORY REPLICA SUPPORT
+# DEMO UI AJAX VERSION - DISTRIBUTED MYSQL SERVERS - DIRECTORY REPLICA SUPPORT
 #
 # Vai trò của file này:
 #   - Cung cấp giao diện web demo tại http://127.0.0.1:8000.
@@ -36,7 +36,7 @@ import requests
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Danh sách Directory Server replica.
-# Tất cả các Directory Server này cùng đọc/ghi bảng MySQL `directory`.
+# Tất cả các Directory Server này cùng đọc/ghi bảng `directory` trên Directory MySQL Server port 3310.
 # Demo UI sẽ thử theo thứ tự từ trên xuống. Nếu 5000 chết, sẽ tự thử 5010, rồi 5020.
 DIRECTORY_URLS = [
     "http://127.0.0.1:5000",
@@ -112,6 +112,30 @@ SERVICE_CONFIG = {
 
 STARTED_PROCESSES = {}
 app = Flask(__name__)
+
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+
+def get_project_python_executable():
+    """
+    Lấy đúng Python interpreter của project.
+
+    Lý do cần hàm này:
+    - Nút Restart trong Demo UI dùng subprocess để chạy directory_server.py/regional_node.py.
+    - Nếu Demo UI đang chạy bằng Python ngoài hệ thống thay vì .venv,
+      service con có thể lỗi thiếu thư viện mysql-connector-python.
+    - Hàm này ưu tiên dùng .venv trong project nếu tồn tại.
+    """
+    if is_windows():
+        venv_python = os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe")
+    else:
+        venv_python = os.path.join(BASE_DIR, ".venv", "bin", "python")
+
+    if os.path.exists(venv_python):
+        return venv_python
+
+    return sys.executable
 
 
 # ========================= DIRECTORY REPLICA HELPER =========================
@@ -226,15 +250,28 @@ def get_windows_process_info(pid):
         return None, ""
 
 
-def kill_pid_tree(pid):
-    """Kill a PID and its child processes."""
+def kill_pid_only(pid):
+    """
+    Kill đúng một PID đang listen trên port được chọn.
+
+    Bản sửa quan trọng:
+    - Không dùng taskkill /T trên Windows.
+    - Không kill parent process.
+    - Không kill process tree.
+    - Tránh lỗi chọn Directory 5000 nhưng Directory 5010, 5020,
+      EU hoặc ASIA bị kill theo do chung parent/process tree.
+
+    Vì sao chỉ kill PID theo port?
+    - Mỗi Flask service đang listen trên một port riêng.
+    - Muốn kill Directory 5000 thì chỉ kill PID đang listen port 5000.
+    - Các service khác có port khác nên không bị ảnh hưởng.
+    """
     if is_windows():
-        # /T kills child processes; /F forces termination.
-        result = run_silent(["taskkill", "/PID", str(pid), "/F", "/T"])
+        result = run_silent(["taskkill", "/PID", str(pid), "/F"])
         return result.returncode == 0, (result.stdout + result.stderr).strip()
-    else:
-        result = run_silent(["kill", "-9", str(pid)])
-        return result.returncode == 0, (result.stdout + result.stderr).strip()
+
+    result = run_silent(["kill", "-9", str(pid)])
+    return result.returncode == 0, (result.stdout + result.stderr).strip()
 
 
 def kill_node_process(target):
@@ -245,15 +282,17 @@ def kill_node_process(target):
         - Node NA / EU / ASIA
         - Directory 5000 / 5010 / 5020
 
-    Cách hoạt động:
-        1. Dựa vào SERVICE_CONFIG để biết service đang chạy ở port nào.
-        2. Dùng netstat/lsof để tìm PID đang listen trên port đó.
-        3. Kill PID bằng taskkill/kill.
-        4. Kiểm tra lại port để chắc chắn service đã DOWN.
+    Bản sửa hoàn chỉnh:
+        1. Chỉ tìm PID đang listen trên port của service được chọn.
+        2. Chỉ kill đúng PID đó.
+        3. Không kill parent process.
+        4. Không dùng taskkill /T.
+        5. Không kill cả process tree.
 
-    Lưu ý:
-        - Nếu kill Directory 5000, Demo UI vẫn có thể lookup qua 5010 hoặc 5020.
-        - Nếu kill cả 3 Directory thì Demo UI không lookup được OID nữa.
+    Lý do sửa:
+        Bản cũ dùng taskkill /T và có logic kill parent process.
+        Khi nhiều service được chạy/restart từ cùng Demo UI hoặc cùng PyCharm,
+        kill một Directory có thể kéo theo Directory khác hoặc Regional Node khác.
     """
     target = (target or "").upper()
 
@@ -263,31 +302,20 @@ def kill_node_process(target):
     service = SERVICE_CONFIG[target]
     label = service["label"]
     port = service["port"]
-    process_marker = service["process_marker"]
 
+    # Lấy đúng PID đang listen trên port của service được chọn.
     listening_pids = get_pids_by_port(port)
 
     if not listening_pids:
         return False, f"{label} is not running on port {port}."
 
-    pids_to_kill = set(listening_pids)
-
-    # Nếu Flask chạy debug reloader, PID đang listen có thể là child process.
-    # Trên Windows, kiểm tra parent process để kill luôn parent reloader nếu đúng script.
-    if is_windows():
-        for pid in listening_pids:
-            parent_pid, _cmd = get_windows_process_info(pid)
-            if parent_pid:
-                _grand, parent_cmd = get_windows_process_info(parent_pid)
-                if process_marker in parent_cmd:
-                    pids_to_kill.add(parent_pid)
-
     killed = []
     errors = []
 
-    # Kill parent trước child để tránh Flask reloader tự bật lại process.
-    for pid in sorted(pids_to_kill, reverse=True):
-        ok, msg = kill_pid_tree(pid)
+    # Chỉ kill từng PID đang listen trên đúng port đó.
+    # Không kill parent, không kill child tree.
+    for pid in listening_pids:
+        ok, msg = kill_pid_only(pid)
         if ok:
             killed.append(pid)
         else:
@@ -295,40 +323,33 @@ def kill_node_process(target):
 
     time.sleep(1)
 
+    # Kiểm tra lại đúng port vừa kill.
     still_running = get_pids_by_port(port)
     if still_running:
         return False, (
             f"Tried to kill {label}, but port {port} is still running. "
             f"Remaining PID(s): {still_running}. "
-            "Hãy đảm bảo Flask đang chạy debug=False, use_reloader=False rồi thử lại."
+            "Hãy kiểm tra service có bị tự restart từ PyCharm hoặc terminal khác không."
         )
 
     if killed:
-        return True, f"Killed {label} on port {port}. PID(s): {killed}"
+        return True, f"Killed only {label} on port {port}. PID(s): {killed}"
 
     return False, "; ".join(errors) if errors else f"Could not kill {label}."
-
 
 def start_node_process(target):
     """
     Restart/start một service theo lựa chọn trên Demo UI.
 
+    Bản sửa hoàn chỉnh:
+    - Ưu tiên chạy bằng .venv/Scripts/python.exe của project.
+    - Ghi log riêng cho từng service vào thư mục logs/.
+    - Chờ lâu hơn để Flask có thời gian khởi động.
+    - Nếu service không ALIVE, trả về nội dung log để biết lỗi thật.
+
     Service có thể là:
         - Node NA / EU / ASIA
         - Directory 5000 / 5010 / 5020
-
-    Cách hoạt động:
-        1. Dựa vào SERVICE_CONFIG để biết script và tham số cần chạy.
-        2. Nếu port đã có process listen thì báo service đã chạy.
-        3. Nếu port chưa chạy thì dùng subprocess.Popen để chạy lại script.
-        4. Kiểm tra port sau 1.5 giây để xác nhận service đã ALIVE.
-
-    Ví dụ:
-        target = "DIRECTORY_5020"
-        -> chạy: python directory_server.py 5020
-
-        target = "EU"
-        -> chạy: python regional_node.py EU 5002
     """
     target = (target or "").upper()
 
@@ -349,36 +370,81 @@ def start_node_process(target):
     if not os.path.exists(script_path):
         return False, f"{script_name} not found at: {script_path}"
 
+    python_exe = get_project_python_executable()
+    if not os.path.exists(python_exe):
+        return False, f"Python executable not found: {python_exe}"
+
+    log_path = os.path.join(LOG_DIR, f"{target.lower()}_{port}.log")
+
     try:
-        command = [sys.executable, script_path] + args
+        command = [python_exe, script_path] + args
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        # Ghi log ra file để biết vì sao service không start được.
+        log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+        log_file.write("COMMAND: " + " ".join(command) + "\n")
+        log_file.write("WORKDIR: " + BASE_DIR + "\n")
+        log_file.write("=" * 80 + "\n")
+        log_file.flush()
 
         if is_windows():
             proc = subprocess.Popen(
                 command,
                 cwd=BASE_DIR,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         else:
             proc = subprocess.Popen(
                 command,
                 cwd=BASE_DIR,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                env=env,
             )
 
         STARTED_PROCESSES[target] = proc
-        time.sleep(1.5)
 
-        if get_pids_by_port(port):
-            return True, f"Started {label} on port {port}. PID: {proc.pid}"
+        # Chờ tối đa 6 giây để server kịp listen port.
+        for _ in range(12):
+            time.sleep(0.5)
+            if get_pids_by_port(port):
+                return True, (
+                    f"Started {label} on port {port}. PID: {proc.pid}. "
+                    f"Python: {python_exe}. Log: {log_path}"
+                )
 
-        return False, f"Tried to start {label}, but port {port} is still not listening."
+            # Nếu process chết sớm thì đọc log trả về luôn.
+            if proc.poll() is not None:
+                break
+
+        # Nếu không listen port, đọc log để hiện lỗi thật.
+        try:
+            log_file.flush()
+            log_file.close()
+        except Exception:
+            pass
+
+        log_content = ""
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                log_content = f.read().strip()
+        except Exception as log_exc:
+            log_content = f"Cannot read log file {log_path}: {log_exc}"
+
+        return False, (
+            f"Tried to start {label}, but port {port} is still not listening.\n"
+            f"Python used: {python_exe}\n"
+            f"Log file: {log_path}\n"
+            f"Log content:\n{log_content}"
+        )
 
     except Exception as exc:
         return False, f"Cannot start {label}: {exc}"
-
 
 
 
@@ -783,7 +849,7 @@ def get_ui_state():
         "directory_items": items,
         "directory_preview": items[:10],
         "directory_count": len(directory),
-        "directory_file": "MySQL table: directory | Directory replicas: 5000, 5010, 5020",
+        "directory_file": "Directory DB 3310 | Node DBs: NA 3311, EU 3312, ASIA 3313 | Directory replicas: 5000, 5010, 5020",
     }
 
 
@@ -1597,7 +1663,7 @@ def api_start_node():
 if __name__ == "__main__":
     print("Demo UI running at http://127.0.0.1:8000")
     print("Project folder:", BASE_DIR)
-    print("Storage: MySQL table: directory")
+    print("Storage: distributed MySQL servers")
     print("Directory replicas:", ", ".join(DIRECTORY_URLS))
-    print("Make sure at least one Directory Server and all Regional Nodes are already running.")
+    print("Make sure Docker MySQL servers, at least one Directory Server, and all Regional Nodes are running.")
     app.run(host="127.0.0.1", port=8000, debug=False, use_reloader=False)

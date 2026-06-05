@@ -1,0 +1,13 @@
+USE node_na_db;
+
+DROP TABLE IF EXISTS users;
+
+CREATE TABLE users (
+    oid VARCHAR(36) PRIMARY KEY,
+    username VARCHAR(100) NOT NULL,
+    bio TEXT,
+    region ENUM('NA', 'EU', 'ASIA') NOT NULL,
+    interests JSON,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);

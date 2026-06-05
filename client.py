@@ -4,7 +4,7 @@ import requests
 
 # ============================================================
 # CLIENT FOR DISTRIBUTED SOCIAL MEDIA PROFILES
-# MYSQL VERSION + DIRECTORY SERVER REPLICA FALLBACK
+# DISTRIBUTED MYSQL SERVERS + DIRECTORY SERVER REPLICA FALLBACK
 #
 # Vai trò file này:
 #   - Client terminal dùng để demo dự phòng ngoài Demo UI.
@@ -36,7 +36,7 @@ import requests
 # ========================= CONFIG =========================
 
 # Danh sách Directory Server replica.
-# Tất cả cùng dùng chung MySQL table: directory.
+# Tất cả Directory Server replicas cùng dùng Directory MySQL Server port 3310, database directory_db, table directory.
 DIRECTORY_URLS = [
     "http://127.0.0.1:5000",
     "http://127.0.0.1:5010",
@@ -126,7 +126,7 @@ def lookup_oid(oid):
         OID abc-123 -> Directory trả EU
 
     Luồng:
-        Client -> Directory replica -> MySQL table directory
+        Client -> Directory replica -> Directory MySQL Server port 3310 -> table directory
         Directory -> Client: location hiện tại của OID
 
     Nếu Directory 5000 chết:
@@ -377,7 +377,7 @@ def load_directory_mapping():
     Lấy toàn bộ mapping OID -> Region từ Directory Server.
 
     Bản hiện tại không đọc file JSON local nữa.
-    Hàm này gọi API /all của Directory Server để lấy mapping từ MySQL table directory.
+    Hàm này gọi API /all của Directory Server để lấy mapping từ Directory DB server.
 
     Có hỗ trợ Directory replica fallback.
     """
