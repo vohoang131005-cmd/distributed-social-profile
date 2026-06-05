@@ -3,21 +3,51 @@ import time
 import requests
 
 # ============================================================
-# CLIENT FOR DISTRIBUTED SOCIAL MEDIA PROFILES - MYSQL VERSION
+# CLIENT FOR DISTRIBUTED SOCIAL MEDIA PROFILES
+# MYSQL VERSION + DIRECTORY SERVER REPLICA FALLBACK
 #
-# Chạy sau khi đã chạy:
-#   python generate_data.py
-#   python directory_server.py
-#   python regional_node.py NA 5001
-#   python regional_node.py EU 5002
-#   python regional_node.py ASIA 5003
+# Vai trò file này:
+#   - Client terminal dùng để demo dự phòng ngoài Demo UI.
+#   - Query User object bằng OID.
+#   - Move User object sang region khác nhưng giữ nguyên OID.
+#   - Demo failure case: kill Node B/EU, target node down, Directory replica fallback.
 #
-# Sau đó:
-#   python client.py
+# Cách chạy hệ thống:
+#   1) python generate_data.py
+#
+#   2) python directory_server.py 5000
+#   3) python directory_server.py 5010
+#   4) python directory_server.py 5020
+#
+#   5) python regional_node.py NA 5001
+#   6) python regional_node.py EU 5002
+#   7) python regional_node.py ASIA 5003
+#
+#   8) python client.py
+#
+# Ý tưởng Directory replica:
+#   - Có nhiều Directory Server cùng đọc/ghi bảng MySQL directory.
+#   - Nếu Directory 5000 chết, client thử Directory 5010.
+#   - Nếu Directory 5010 chết, client thử Directory 5020.
+#   - Nếu cả 3 Directory đều chết thì client mới báo lỗi.
 # ============================================================
 
-# Dùng 127.0.0.1 thay vì localhost để tránh lỗi localhost trỏ nhầm service.
-DIRECTORY_URL = "http://127.0.0.1:5000"
+
+# ========================= CONFIG =========================
+
+# Danh sách Directory Server replica.
+# Tất cả cùng dùng chung MySQL table: directory.
+DIRECTORY_URLS = [
+    "http://127.0.0.1:5000",
+    "http://127.0.0.1:5010",
+    "http://127.0.0.1:5020",
+]
+
+# Giữ lại biến này để dễ đọc, nhưng các hàm chính dùng DIRECTORY_URLS.
+DIRECTORY_URL = DIRECTORY_URLS[0]
+
+# Các Regional Node.
+# Mỗi node tương ứng với một region và một bảng MySQL.
 SITE_URLS = {
     "NA": "http://127.0.0.1:5001",
     "EU": "http://127.0.0.1:5002",
@@ -30,32 +60,114 @@ VALID_REGIONS = set(SITE_URLS.keys())
 # ========================= BASIC HTTP HELPERS =========================
 
 def safe_json_response(resp):
-    """Trả về JSON nếu response là JSON, nếu không thì trả text."""
+    """
+    Chuyển response HTTP thành JSON nếu có thể.
+
+    Nếu server trả JSON:
+        -> return resp.json()
+
+    Nếu server trả HTML/text:
+        -> return {"raw_response": resp.text}
+
+    Mục đích:
+        - Tránh lỗi khi print response không phải JSON.
+        - Giúp debug dễ hơn.
+    """
     try:
         return resp.json()
     except ValueError:
         return {"raw_response": resp.text}
 
 
+def directory_request(method, path, **kwargs):
+    """
+    Gửi request đến Directory Server có cơ chế fallback replica.
+
+    Input:
+        method: "GET", "POST", "PUT", ...
+        path: ví dụ "/lookup/<oid>", "/all", "/update"
+        kwargs: json=..., timeout=...
+
+    Luồng xử lý:
+        1. Thử Directory Server 5000.
+        2. Nếu 5000 không phản hồi thì thử 5010.
+        3. Nếu 5010 không phản hồi thì thử 5020.
+        4. Nếu tất cả đều chết thì raise lỗi.
+
+    Output:
+        (resp, used_directory)
+
+    Trong đó:
+        resp: HTTP response.
+        used_directory: URL Directory Server đã phản hồi.
+    """
+    timeout = kwargs.pop("timeout", 3)
+    last_error = None
+
+    for base_url in DIRECTORY_URLS:
+        try:
+            url = f"{base_url}{path}"
+            resp = requests.request(method, url, timeout=timeout, **kwargs)
+            return resp, base_url
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            print(f"Directory unavailable: {base_url} -> {exc}")
+
+    raise requests.exceptions.RequestException(
+        f"All Directory Servers are unavailable. Last error: {last_error}"
+    )
+
+
 def lookup_oid(oid):
-    """Hỏi Directory Server xem OID hiện đang ở region nào."""
+    """
+    Hỏi Directory Server xem OID hiện đang nằm ở region nào.
+
+    Ví dụ:
+        OID abc-123 -> Directory trả EU
+
+    Luồng:
+        Client -> Directory replica -> MySQL table directory
+        Directory -> Client: location hiện tại của OID
+
+    Nếu Directory 5000 chết:
+        directory_request() tự thử 5010 hoặc 5020.
+    """
     try:
-        resp = requests.get(f"{DIRECTORY_URL}/lookup/{oid}", timeout=2)
+        resp, used_directory = directory_request("GET", f"/lookup/{oid}", timeout=2)
 
         if resp.status_code == 200:
             data = resp.json()
-            return data.get("location")
+            location = data.get("location")
+            print(f"Directory lookup used: {used_directory} | {oid} -> {location}")
+            return location
 
         print(f"OID {oid} not found in Directory. Response: {safe_json_response(resp)}")
         return None
 
     except requests.exceptions.RequestException as exc:
-        print(f"Directory Server unavailable: {exc}")
+        print(f"All Directory Servers unavailable: {exc}")
         return None
 
 
 def fetch_user(region, oid, retries=3):
-    """Lấy User object từ Regional Node, có retry khi node bị lỗi."""
+    """
+    Lấy User object từ Regional Node.
+
+    Input:
+        region: NA/EU/ASIA
+        oid: OID cần truy xuất
+        retries: số lần thử lại nếu node down
+
+    Luồng:
+        1. Xác định URL node theo region.
+        2. Gọi GET /user/<oid>.
+        3. Nếu node down thì retry tối đa retries lần.
+        4. Nếu vẫn lỗi thì trả thông báo rõ ràng.
+
+    Ý nghĩa:
+        - Demo failure case không crash.
+        - Client báo lỗi có kiểm soát khi node bị kill.
+    """
     site_url = SITE_URLS.get(region)
 
     if not site_url:
@@ -81,7 +193,16 @@ def fetch_user(region, oid, retries=3):
 
 
 def post_user(region, user):
-    """Tạo/copy User object sang Regional Node mới."""
+    """
+    Insert/copy User object sang Regional Node.
+
+    Dùng trong luồng move:
+        - Copy user từ old_region sang new_region.
+        - OID giữ nguyên.
+        - Field region được đổi thành new_region.
+
+    Thành công khi Regional Node trả status code 201.
+    """
     try:
         resp = requests.post(f"{SITE_URLS[region]}/user", json=user, timeout=3)
         return resp.status_code == 201, resp.text
@@ -90,7 +211,17 @@ def post_user(region, user):
 
 
 def delete_user(region, oid):
-    """Xóa User object khỏi Regional Node cũ."""
+    """
+    Xóa User object khỏi Regional Node.
+
+    Dùng trong 2 trường hợp:
+        1. Move thành công -> xóa old copy ở old_region.
+        2. Directory update thất bại -> xóa copy mới ở new_region để rollback.
+
+    Trả True nếu:
+        - Xóa thành công, hoặc
+        - Object không tồn tại nữa.
+    """
     try:
         resp = requests.delete(f"{SITE_URLS[region]}/user/{oid}", timeout=3)
         return resp.status_code in (200, 404), resp.text
@@ -102,8 +233,16 @@ def delete_user(region, oid):
 
 def get_user(oid):
     """
-    Truy vấn User bằng OID:
-    Client -> Directory -> Regional Node.
+    Truy vấn User bằng OID.
+
+    Đây là luồng chính của đề tài:
+        Client chỉ biết OID.
+        Client hỏi Directory: OID này đang ở region nào?
+        Client gọi đúng Regional Node để lấy User object.
+
+    Ý nghĩa CSDL phân tán:
+        - Chứng minh location transparency.
+        - Client không cần biết trước object nằm ở NA/EU/ASIA.
     """
     print(f"\nLooking up OID: {oid}")
 
@@ -132,12 +271,21 @@ def move_user(oid, new_region):
     Di chuyển User sang region mới nhưng giữ nguyên OID.
 
     Thứ tự an toàn:
-    1. Lookup old_region
-    2. Fetch user từ old_region
-    3. Insert user sang new_region với cùng OID
-    4. Update Directory
-    5. Xóa old copy
-    6. Nếu update Directory lỗi thì rollback copy mới
+        1. Lookup old_region từ Directory.
+        2. Fetch User object từ old_region.
+        3. Insert User object sang new_region với cùng OID.
+        4. Update Directory: OID -> new_region.
+        5. Nếu Directory update thành công, delete old copy.
+        6. Nếu Directory update thất bại, rollback bằng cách xóa copy mới.
+
+    Vì sao cần rollback?
+        Nếu insert sang node mới thành công nhưng Directory update lỗi,
+        hệ thống sẽ có 2 bản object ở 2 node khác nhau.
+        Vì vậy phải xóa bản copy mới để dữ liệu không bị lệch.
+
+    Directory replica:
+        Bước update Directory dùng directory_request().
+        Nếu Directory 5000 chết, client tự thử 5010 hoặc 5020.
     """
     new_region = new_region.upper().strip()
 
@@ -174,8 +322,9 @@ def move_user(oid, new_region):
         return {"error": f"Cannot create user in {new_region}: {msg}"}
 
     try:
-        update_resp = requests.put(
-            f"{DIRECTORY_URL}/update",
+        update_resp, used_directory = directory_request(
+            "PUT",
+            "/update",
             json={
                 "oid": oid,
                 "new_region": new_region,
@@ -185,9 +334,13 @@ def move_user(oid, new_region):
         )
 
         if update_resp.status_code != 200:
-            # Rollback copy mới nếu Directory update thất bại.
             delete_user(new_region, oid)
-            return {"error": f"Directory update failed. Rolled back new copy. Response: {update_resp.text}"}
+            return {
+                "error": (
+                    "Directory update failed. Rolled back new copy. "
+                    f"Used Directory: {used_directory}. Response: {update_resp.text}"
+                )
+            }
 
         delete_ok, delete_msg = delete_user(old_region, oid)
 
@@ -201,46 +354,58 @@ def move_user(oid, new_region):
             }
 
         print(f"Move successful. OID is unchanged: {oid}")
+        print(f"Directory update used: {used_directory}")
 
         return {
             "success": True,
             "oid": oid,
             "old_region": old_region,
             "new_region": new_region,
+            "directory_used": used_directory,
             "message": "OID is unchanged"
         }
 
     except requests.exceptions.RequestException as exc:
-        # Nếu lỗi xảy ra sau khi tạo copy mới nhưng trước/sau khi update Directory,
-        # cố gắng rollback copy mới. Đây chưa phải 2PC nhưng đủ an toàn cho demo.
         delete_user(new_region, oid)
         return {"error": f"Move failed and new copy was rolled back: {exc}"}
 
 
-# ========================= LOCAL DATA HELPERS =========================
+# ========================= DIRECTORY SAMPLE HELPERS =========================
 
-def load_directory_file():
-    """Lấy Directory mapping từ Directory Server thay vì đọc file JSON local."""
+def load_directory_mapping():
+    """
+    Lấy toàn bộ mapping OID -> Region từ Directory Server.
+
+    Bản hiện tại không đọc file JSON local nữa.
+    Hàm này gọi API /all của Directory Server để lấy mapping từ MySQL table directory.
+
+    Có hỗ trợ Directory replica fallback.
+    """
     try:
-        resp = requests.get(f"{DIRECTORY_URL}/all", timeout=3)
+        resp, used_directory = directory_request("GET", "/all", timeout=3)
+
         if resp.status_code == 200:
             data = resp.json()
+            print(f"Loaded directory mapping from: {used_directory}")
             return data.get("directory", {})
 
         print(f"Cannot load directory from server. Response: {safe_json_response(resp)}")
         return {}
 
     except requests.exceptions.RequestException as exc:
-        print(f"Cannot connect to Directory Server to load OID samples: {exc}")
+        print(f"Cannot connect to any Directory Server to load OID samples: {exc}")
         return {}
 
 
 def first_oid_in_region(target_region=None):
     """
-    Lấy OID đầu tiên trong directory.
-    Nếu target_region được truyền vào thì lấy OID thuộc region đó.
+    Lấy OID đầu tiên trong Directory.
+
+    Nếu target_region được truyền vào:
+        - Chỉ lấy OID thuộc region đó.
+        - Ví dụ first_oid_in_region("EU") lấy một OID đang ở EU.
     """
-    directory = load_directory_file()
+    directory = load_directory_mapping()
 
     for oid, region in directory.items():
         if target_region is None or region == target_region:
@@ -250,8 +415,10 @@ def first_oid_in_region(target_region=None):
 
 
 def print_oid_samples(limit=5):
-    """In vài OID mẫu để dễ demo."""
-    directory = load_directory_file()
+    """
+    In vài OID mẫu để dễ copy khi demo terminal.
+    """
+    directory = load_directory_mapping()
 
     if not directory:
         print("No data found in MySQL Directory table. Run: python generate_data.py")
@@ -269,15 +436,28 @@ def print_oid_samples(limit=5):
 # ========================= HEALTH CHECK =========================
 
 def check_health():
-    """Kiểm tra trạng thái Directory Server và các Regional Nodes."""
+    """
+    Kiểm tra trạng thái toàn hệ thống.
+
+    Kiểm tra:
+        - Tất cả Directory Server replica: 5000, 5010, 5020.
+        - Regional Node NA/EU/ASIA.
+
+    Ý nghĩa:
+        Nếu Directory 5000 down nhưng 5010 hoặc 5020 còn alive,
+        hệ thống vẫn có thể lookup OID qua replica.
+    """
     print("\nSYSTEM HEALTH")
 
-    try:
-        resp = requests.get(f"{DIRECTORY_URL}/health", timeout=2)
-        print("Directory:", safe_json_response(resp))
-    except requests.exceptions.RequestException:
-        print("Directory: DOWN")
+    print("\nDIRECTORY SERVERS:")
+    for url in DIRECTORY_URLS:
+        try:
+            resp = requests.get(f"{url}/health", timeout=2)
+            print(f"{url}:", safe_json_response(resp))
+        except requests.exceptions.RequestException:
+            print(f"{url}: DOWN")
 
+    print("\nREGIONAL NODES:")
     for region, url in SITE_URLS.items():
         try:
             resp = requests.get(f"{url}/health", timeout=2)
@@ -291,9 +471,14 @@ def check_health():
 def normal_demo():
     """
     Demo bình thường:
-    1. Query một user bằng OID
-    2. Move user sang region khác
-    3. Query lại cùng OID
+        1. Query một user bằng OID.
+        2. Move user sang region khác.
+        3. Query lại cùng OID.
+
+    Mục tiêu chứng minh:
+        - Client chỉ cần OID.
+        - Directory resolve OID -> Region.
+        - Move không làm đổi OID.
     """
     oid = first_oid_in_region()
 
@@ -324,8 +509,15 @@ def normal_demo():
 
 def demo_kill_node_b():
     """
-    Demo failure case:
-    Chọn Node B = EU.
+    Demo failure case: kill Node B/EU.
+
+    Luồng:
+        1. Chọn một OID thuộc EU.
+        2. Query trước khi kill EU.
+        3. Người dùng tự kill terminal EU.
+        4. Query lại OID đó.
+        5. Client retry và báo lỗi rõ ràng.
+        6. Restart EU rồi query lại.
     """
     oid = first_oid_in_region("EU")
 
@@ -351,7 +543,17 @@ def demo_kill_node_b():
 
 def demo_move_target_down():
     """
-    Demo move user khi target node bị down.
+    Demo failure case: target node down during move.
+
+    Ví dụ:
+        - User đang ở NA.
+        - Muốn move sang EU.
+        - Nhưng Node EU đang down.
+
+    Kết quả đúng:
+        - Insert sang EU thất bại.
+        - Directory không update.
+        - Old copy ở NA không bị xóa.
     """
     oid = first_oid_in_region("NA")
 
@@ -374,7 +576,35 @@ def demo_move_target_down():
     get_user(oid)
 
 
+def demo_directory_replica_failure():
+    """
+    Demo failure case: Directory Server chính chết nhưng replica vẫn hoạt động.
+
+    Cách demo:
+        1. Chạy Directory 5000, 5010, 5020.
+        2. Tắt Directory 5000.
+        3. Chạy chức năng này.
+        4. Client sẽ fallback sang 5010 hoặc 5020.
+
+    Ý nghĩa:
+        - Khắc phục single point of failure ở mức Directory Server process.
+        - Nếu một Directory process chết, hệ thống vẫn lookup được OID.
+    """
+    oid = first_oid_in_region()
+
+    if not oid:
+        print("No OID found. Make sure at least one Directory replica and MySQL are running.")
+        return
+
+    print("\n========== FAILURE DEMO: DIRECTORY REPLICA FALLBACK ==========")
+    print("Try query while primary Directory 5000 is down.")
+    get_user(oid)
+
+
 def manual_query():
+    """
+    Cho phép nhập OID thủ công để query.
+    """
     oid = input("Enter OID: ").strip()
 
     if not oid:
@@ -385,6 +615,9 @@ def manual_query():
 
 
 def manual_move():
+    """
+    Cho phép nhập OID và region mới thủ công để move.
+    """
     oid = input("Enter OID: ").strip()
     new_region = input("Enter new region (NA/EU/ASIA): ").strip().upper()
 
@@ -399,6 +632,9 @@ def manual_move():
 # ========================= MENU =========================
 
 def print_menu():
+    """
+    In menu chức năng cho client terminal.
+    """
     print("""
 ================ MENU ================
 1. Normal demo: query + move user
@@ -408,12 +644,19 @@ def print_menu():
 5. Show sample OIDs
 6. Manual query by OID
 7. Manual move user
+8. Failure demo: Directory replica fallback
 0. Exit
 ======================================
 """)
 
 
 def main():
+    """
+    Vòng lặp chính của client terminal.
+
+    Người dùng chọn số trong menu,
+    chương trình gọi hàm demo tương ứng.
+    """
     while True:
         print_menu()
         choice = input("Choose: ").strip()
@@ -432,6 +675,8 @@ def main():
             manual_query()
         elif choice == "7":
             manual_move()
+        elif choice == "8":
+            demo_directory_replica_failure()
         elif choice == "0":
             print("Bye.")
             break

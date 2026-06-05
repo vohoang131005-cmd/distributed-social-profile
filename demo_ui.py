@@ -8,25 +8,44 @@ import subprocess
 import requests
 
 # ============================================================
-# DEMO UI AJAX VERSION - MYSQL STORAGE - NO PAGE RELOAD
+# DEMO UI AJAX VERSION - MYSQL STORAGE - DIRECTORY REPLICA SUPPORT
 #
-# Cách chạy:
+# Vai trò của file này:
+#   - Cung cấp giao diện web demo tại http://127.0.0.1:8000.
+#   - Cho phép health check, query user theo OID, move user, tạo user thủ công,
+#     kill/restart Regional Node và kiểm tra failure case.
+#   - Hỗ trợ nhiều Directory Server replica. Nếu Directory port 5000 chết,
+#     Demo UI sẽ thử tiếp Directory port 5010 hoặc 5020.
+#
+# Cách chạy bản có Directory replica:
 #   1) python generate_data.py
-#   2) python directory_server.py
-#   3) python regional_node.py NA 5001
-#   4) python regional_node.py EU 5002
-#   5) python regional_node.py ASIA 5003
-#   6) python demo_ui.py
-#   7) Mở: http://127.0.0.1:8000
+#   2) python directory_server.py 5000
+#   3) python directory_server.py 5010
+#   4) python directory_server.py 5020
+#   5) python regional_node.py NA 5001
+#   6) python regional_node.py EU 5002
+#   7) python regional_node.py ASIA 5003
+#   8) python demo_ui.py
+#   9) Mở: http://127.0.0.1:8000
 #
-# Lưu ý để nút Kill hoạt động ổn định:
-#   - Nên sửa regional_node.py:
+# Lưu ý để nút Kill Regional Node hoạt động ổn định:
+#   - regional_node.py nên chạy với:
 #       app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
 # ============================================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-DIRECTORY_URL = "http://127.0.0.1:5000"
+# Danh sách Directory Server replica.
+# Tất cả các Directory Server này cùng đọc/ghi bảng MySQL `directory`.
+# Demo UI sẽ thử theo thứ tự từ trên xuống. Nếu 5000 chết, sẽ tự thử 5010, rồi 5020.
+DIRECTORY_URLS = [
+    "http://127.0.0.1:5000",
+    "http://127.0.0.1:5010",
+    "http://127.0.0.1:5020",
+]
+
+# Giữ biến này để dùng cho hiển thị / tương thích tư duy cũ.
+DIRECTORY_URL = DIRECTORY_URLS[0]
 SITE_URLS = {
     "NA": "http://127.0.0.1:5001",
     "EU": "http://127.0.0.1:5002",
@@ -35,8 +54,111 @@ SITE_URLS = {
 REGIONS = ["NA", "EU", "ASIA"]
 NODE_PORTS = {"NA": 5001, "EU": 5002, "ASIA": 5003}
 
+# Các Directory Server replica dùng để demo lỗi Directory.
+# Key dùng trong dropdown UI, port là port cần kill/restart.
+DIRECTORY_PORTS = {
+    "DIRECTORY_5000": 5000,
+    "DIRECTORY_5010": 5010,
+    "DIRECTORY_5020": 5020,
+}
+
+# Cấu hình tất cả service có thể kill/restart từ Demo UI.
+# Regional Node chạy regional_node.py với tham số region + port.
+# Directory Server chạy directory_server.py với tham số port.
+SERVICE_CONFIG = {
+    "NA": {
+        "label": "Node NA",
+        "port": 5001,
+        "script": "regional_node.py",
+        "args": ["NA", "5001"],
+        "process_marker": "regional_node.py",
+    },
+    "EU": {
+        "label": "Node EU",
+        "port": 5002,
+        "script": "regional_node.py",
+        "args": ["EU", "5002"],
+        "process_marker": "regional_node.py",
+    },
+    "ASIA": {
+        "label": "Node ASIA",
+        "port": 5003,
+        "script": "regional_node.py",
+        "args": ["ASIA", "5003"],
+        "process_marker": "regional_node.py",
+    },
+    "DIRECTORY_5000": {
+        "label": "Directory 5000",
+        "port": 5000,
+        "script": "directory_server.py",
+        "args": ["5000"],
+        "process_marker": "directory_server.py",
+    },
+    "DIRECTORY_5010": {
+        "label": "Directory 5010",
+        "port": 5010,
+        "script": "directory_server.py",
+        "args": ["5010"],
+        "process_marker": "directory_server.py",
+    },
+    "DIRECTORY_5020": {
+        "label": "Directory 5020",
+        "port": 5020,
+        "script": "directory_server.py",
+        "args": ["5020"],
+        "process_marker": "directory_server.py",
+    },
+}
+
 STARTED_PROCESSES = {}
 app = Flask(__name__)
+
+
+# ========================= DIRECTORY REPLICA HELPER =========================
+
+def directory_request(method, path, **kwargs):
+    """
+    Gửi request tới Directory Server theo cơ chế fallback.
+
+    Vì sao cần hàm này?
+    - Trước đây Demo UI chỉ gọi Directory Server chính ở port 5000.
+    - Nếu port 5000 chết thì toàn bộ thao tác lookup/update/register bị lỗi.
+    - Bản này có nhiều Directory Server replica: 5000, 5010, 5020.
+    - Hàm này sẽ thử lần lượt từng Directory Server.
+
+    Cách hoạt động:
+    1. Gửi request tới Directory 5000.
+    2. Nếu 5000 không kết nối được hoặc lỗi 5xx, thử Directory 5010.
+    3. Nếu 5010 cũng lỗi, thử Directory 5020.
+    4. Nếu tất cả đều chết, raise RequestException.
+
+    Lưu ý:
+    - Lỗi 404 / 409 không phải lỗi server chết, nên không fallback.
+      Ví dụ: OID không tồn tại hoặc Duplicate OID thì trả về luôn.
+    - Hàm trả về tuple: (response, used_directory_url).
+    """
+    timeout = kwargs.pop("timeout", 3)
+    last_error = None
+
+    for base_url in DIRECTORY_URLS:
+        try:
+            url = f"{base_url}{path}"
+            resp = requests.request(method, url, timeout=timeout, **kwargs)
+
+            # Nếu Directory replica trả lỗi 5xx, thử replica tiếp theo.
+            # Nếu trả 200/201/400/404/409 thì trả về cho code xử lý nghiệp vụ.
+            if resp.status_code >= 500:
+                last_error = f"{base_url} returned HTTP {resp.status_code}: {resp.text}"
+                continue
+
+            return resp, base_url
+
+        except requests.exceptions.RequestException as exc:
+            last_error = f"{base_url} unavailable: {exc}"
+
+    raise requests.exceptions.RequestException(
+        f"All Directory Servers are unavailable. Last error: {last_error}"
+    )
 
 
 # ========================= PROCESS HELPERS =========================
@@ -115,38 +237,55 @@ def kill_pid_tree(pid):
         return result.returncode == 0, (result.stdout + result.stderr).strip()
 
 
-def kill_node_process(region):
+def kill_node_process(target):
     """
-    Kill a regional node by port.
-    Handles normal Flask process and Flask debug reloader process.
-    """
-    region = region.upper()
-    if region not in NODE_PORTS:
-        return False, f"Invalid region: {region}"
+    Kill một service theo lựa chọn trên Demo UI.
 
-    port = NODE_PORTS[region]
+    Service có thể là:
+        - Node NA / EU / ASIA
+        - Directory 5000 / 5010 / 5020
+
+    Cách hoạt động:
+        1. Dựa vào SERVICE_CONFIG để biết service đang chạy ở port nào.
+        2. Dùng netstat/lsof để tìm PID đang listen trên port đó.
+        3. Kill PID bằng taskkill/kill.
+        4. Kiểm tra lại port để chắc chắn service đã DOWN.
+
+    Lưu ý:
+        - Nếu kill Directory 5000, Demo UI vẫn có thể lookup qua 5010 hoặc 5020.
+        - Nếu kill cả 3 Directory thì Demo UI không lookup được OID nữa.
+    """
+    target = (target or "").upper()
+
+    if target not in SERVICE_CONFIG:
+        return False, f"Invalid service target: {target}"
+
+    service = SERVICE_CONFIG[target]
+    label = service["label"]
+    port = service["port"]
+    process_marker = service["process_marker"]
+
     listening_pids = get_pids_by_port(port)
 
     if not listening_pids:
-        return False, f"Node {region} is not running on port {port}."
+        return False, f"{label} is not running on port {port}."
 
     pids_to_kill = set(listening_pids)
 
-    # If regional_node.py was started with Flask debug=True,
-    # the listening child may be restarted by a parent reloader.
-    # Kill parent only when it is also a regional_node.py process.
+    # Nếu Flask chạy debug reloader, PID đang listen có thể là child process.
+    # Trên Windows, kiểm tra parent process để kill luôn parent reloader nếu đúng script.
     if is_windows():
         for pid in listening_pids:
             parent_pid, _cmd = get_windows_process_info(pid)
             if parent_pid:
                 _grand, parent_cmd = get_windows_process_info(parent_pid)
-                if "regional_node.py" in parent_cmd:
+                if process_marker in parent_cmd:
                     pids_to_kill.add(parent_pid)
 
     killed = []
     errors = []
 
-    # Kill parents first when present, then children.
+    # Kill parent trước child để tránh Flask reloader tự bật lại process.
     for pid in sorted(pids_to_kill, reverse=True):
         ok, msg = kill_pid_tree(pid)
         if ok:
@@ -159,35 +298,63 @@ def kill_node_process(region):
     still_running = get_pids_by_port(port)
     if still_running:
         return False, (
-            f"Tried to kill Node {region}, but port {port} is still running. "
+            f"Tried to kill {label}, but port {port} is still running. "
             f"Remaining PID(s): {still_running}. "
-            "Hãy sửa regional_node.py thành debug=False, use_reloader=False rồi chạy lại."
+            "Hãy đảm bảo Flask đang chạy debug=False, use_reloader=False rồi thử lại."
         )
 
     if killed:
-        return True, f"Killed Node {region} on port {port}. PID(s): {killed}"
+        return True, f"Killed {label} on port {port}. PID(s): {killed}"
 
-    return False, "; ".join(errors) if errors else f"Could not kill Node {region}."
+    return False, "; ".join(errors) if errors else f"Could not kill {label}."
 
 
-def start_node_process(region):
-    region = region.upper()
-    if region not in NODE_PORTS:
-        return False, f"Invalid region: {region}"
+def start_node_process(target):
+    """
+    Restart/start một service theo lựa chọn trên Demo UI.
 
-    port = NODE_PORTS[region]
+    Service có thể là:
+        - Node NA / EU / ASIA
+        - Directory 5000 / 5010 / 5020
+
+    Cách hoạt động:
+        1. Dựa vào SERVICE_CONFIG để biết script và tham số cần chạy.
+        2. Nếu port đã có process listen thì báo service đã chạy.
+        3. Nếu port chưa chạy thì dùng subprocess.Popen để chạy lại script.
+        4. Kiểm tra port sau 1.5 giây để xác nhận service đã ALIVE.
+
+    Ví dụ:
+        target = "DIRECTORY_5020"
+        -> chạy: python directory_server.py 5020
+
+        target = "EU"
+        -> chạy: python regional_node.py EU 5002
+    """
+    target = (target or "").upper()
+
+    if target not in SERVICE_CONFIG:
+        return False, f"Invalid service target: {target}"
+
+    service = SERVICE_CONFIG[target]
+    label = service["label"]
+    port = service["port"]
+    script_name = service["script"]
+    args = service["args"]
+
     existing = get_pids_by_port(port)
     if existing:
-        return True, f"Node {region} is already running on port {port}. PID(s): {existing}"
+        return True, f"{label} is already running on port {port}. PID(s): {existing}"
 
-    script_path = os.path.join(BASE_DIR, "regional_node.py")
+    script_path = os.path.join(BASE_DIR, script_name)
     if not os.path.exists(script_path):
-        return False, f"regional_node.py not found at: {script_path}"
+        return False, f"{script_name} not found at: {script_path}"
 
     try:
+        command = [sys.executable, script_path] + args
+
         if is_windows():
             proc = subprocess.Popen(
-                [sys.executable, script_path, region, str(port)],
+                command,
                 cwd=BASE_DIR,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -195,28 +362,48 @@ def start_node_process(region):
             )
         else:
             proc = subprocess.Popen(
-                [sys.executable, script_path, region, str(port)],
+                command,
                 cwd=BASE_DIR,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
 
-        STARTED_PROCESSES[region] = proc
+        STARTED_PROCESSES[target] = proc
         time.sleep(1.5)
 
         if get_pids_by_port(port):
-            return True, f"Started Node {region} on port {port}. PID: {proc.pid}"
-        return False, f"Tried to start Node {region}, but port {port} is still not listening."
+            return True, f"Started {label} on port {port}. PID: {proc.pid}"
+
+        return False, f"Tried to start {label}, but port {port} is still not listening."
+
     except Exception as exc:
-        return False, f"Cannot start Node {region}: {exc}"
+        return False, f"Cannot start {label}: {exc}"
+
+
 
 
 # ========================= DATA HELPERS =========================
 
 def fetch_directory_from_server():
-    """Lấy mapping OID -> Region từ Directory Server. Không đọc file JSON local nữa."""
+    """
+    Lấy toàn bộ mapping OID -> Region từ Directory Server.
+
+    API được gọi:
+        GET /all
+
+    Điểm mới:
+    - Không gọi cố định port 5000 nữa.
+    - Dùng directory_request() để tự chuyển sang Directory replica khác nếu port 5000 chết.
+
+    Kết quả trả về:
+        {
+            "oid-1": "NA",
+            "oid-2": "EU",
+            "oid-3": "ASIA"
+        }
+    """
     try:
-        resp = requests.get(f"{DIRECTORY_URL}/all", timeout=3)
+        resp, used_directory = directory_request("GET", "/all", timeout=3)
         if resp.status_code == 200:
             return resp.json().get("directory", {})
     except requests.exceptions.RequestException:
@@ -228,17 +415,30 @@ def fetch_directory_from_server():
 # ========================= SYSTEM HELPERS =========================
 
 def health_check():
+    """
+    Kiểm tra trạng thái toàn bộ hệ thống.
+
+    Thành phần được kiểm tra:
+    1. Các Directory Server replica: 5000, 5010, 5020.
+    2. Ba Regional Node: NA, EU, ASIA.
+
+    Demo UI dùng hàm này để hiển thị ALIVE/DOWN trên màn hình.
+    """
     results = {}
 
-    try:
-        r = requests.get(f"{DIRECTORY_URL}/health", timeout=1.5)
-        if r.status_code == 200:
-            results["Directory"] = {"status": "alive", "detail": r.json()}
-        else:
-            results["Directory"] = {"status": "error", "detail": r.text}
-    except requests.exceptions.RequestException as exc:
-        results["Directory"] = {"status": "down", "detail": str(exc)}
+    # Kiểm tra từng Directory Server replica.
+    for directory_url in DIRECTORY_URLS:
+        name = f"Directory {directory_url.rsplit(':', 1)[-1]}"
+        try:
+            r = requests.get(f"{directory_url}/health", timeout=1.5)
+            if r.status_code == 200:
+                results[name] = {"status": "alive", "detail": r.json()}
+            else:
+                results[name] = {"status": "error", "detail": r.text}
+        except requests.exceptions.RequestException as exc:
+            results[name] = {"status": "down", "detail": str(exc)}
 
+    # Kiểm tra 3 Regional Nodes.
     for region, url in SITE_URLS.items():
         try:
             r = requests.get(f"{url}/health", timeout=1.5)
@@ -253,16 +453,48 @@ def health_check():
 
 
 def lookup_oid(oid):
+    """
+    Lookup OID để biết object đang nằm ở region nào.
+
+    API được gọi:
+        GET /lookup/<oid>
+
+    Luồng:
+    1. Gửi OID tới Directory Server.
+    2. Directory đọc bảng MySQL `directory`.
+    3. Directory trả về region hiện tại: NA / EU / ASIA.
+
+    Có hỗ trợ fallback Directory replica:
+    - Nếu Directory 5000 chết, thử 5010.
+    - Nếu 5010 chết, thử 5020.
+    """
     try:
-        resp = requests.get(f"{DIRECTORY_URL}/lookup/{oid}", timeout=2)
+        resp, used_directory = directory_request("GET", f"/lookup/{oid}", timeout=2)
         if resp.status_code == 200:
             return resp.json().get("location"), None
-        return None, f"Directory lookup failed: {resp.text}"
+        return None, f"Directory lookup failed via {used_directory}: {resp.text}"
     except requests.exceptions.RequestException as exc:
-        return None, f"Directory Server unavailable: {exc}"
+        return None, f"All Directory Servers unavailable: {exc}"
 
 
 def fetch_user(region, oid, retries=3):
+    """
+    Lấy User object từ Regional Node tương ứng.
+
+    Input:
+        region: NA / EU / ASIA
+        oid: OID cần tìm
+        retries: số lần thử lại khi node bị down
+
+    API được gọi:
+        GET /user/<oid> ở node tương ứng
+
+    Ví dụ:
+        region = EU -> gọi http://127.0.0.1:5002/user/<oid>
+
+    Nếu node bị kill:
+        Hàm thử lại tối đa 3 lần rồi trả lỗi rõ ràng, không làm UI crash.
+    """
     url = SITE_URLS.get(region)
     if not url:
         return None, f"Unknown region: {region}"
@@ -282,6 +514,15 @@ def fetch_user(region, oid, retries=3):
 
 
 def query_user_by_oid(oid):
+    """
+    Luồng Query User by OID.
+
+    Đây là luồng chính chứng minh location transparency:
+    1. Client chỉ nhập OID, không nhập region.
+    2. Demo UI hỏi Directory: OID này đang ở region nào?
+    3. Sau khi có region, Demo UI gọi đúng Regional Node để lấy User object.
+    4. Trả kết quả và các bước xử lý về giao diện.
+    """
     steps = [f"Client receives OID: {oid}"]
 
     region, error = lookup_oid(oid)
@@ -301,11 +542,28 @@ def query_user_by_oid(oid):
 
 
 def post_user(region, user):
+    """
+    Gửi User object sang Regional Node.
+
+    Dùng trong 2 trường hợp:
+    - Move user: copy object sang node mới.
+    - Create user: tạo user object thủ công ở region được chọn.
+
+    API được gọi:
+        POST /user
+    """
     resp = requests.post(f"{SITE_URLS[region]}/user", json=user, timeout=3)
     return resp.status_code == 201, resp.text
 
 
 def delete_user(region, oid):
+    """
+    Xóa User object khỏi một Regional Node.
+
+    Dùng trong 2 trường hợp:
+    - Sau khi move thành công: xóa old copy ở node cũ.
+    - Khi rollback: xóa bản copy mới nếu Directory update/register thất bại.
+    """
     try:
         requests.delete(f"{SITE_URLS[region]}/user/{oid}", timeout=3)
     except requests.exceptions.RequestException:
@@ -313,6 +571,21 @@ def delete_user(region, oid):
 
 
 def move_user(oid, new_region):
+    """
+    Di chuyển User object sang region mới nhưng giữ nguyên OID.
+
+    Thứ tự an toàn:
+    1. Lookup Directory để biết old_region.
+    2. Fetch object từ old_region.
+    3. Insert object sang new_region với cùng OID.
+    4. Update Directory: OID -> new_region.
+    5. Nếu update Directory thành công, delete old copy ở old_region.
+    6. Nếu update Directory thất bại, rollback bằng cách delete bản copy mới.
+
+    Điểm mới:
+    - Bước update Directory dùng directory_request(), nên nếu Directory 5000 chết
+      thì có thể tự chuyển sang Directory 5010/5020.
+    """
     steps = [f"Move request: OID {oid} -> {new_region}"]
 
     if new_region not in SITE_URLS:
@@ -349,8 +622,9 @@ def move_user(oid, new_region):
 
         steps.append(f"Inserted same OID into Node {new_region}")
 
-        update_resp = requests.put(
-            f"{DIRECTORY_URL}/update",
+        update_resp, used_directory = directory_request(
+            "PUT",
+            "/update",
             json={"oid": oid, "new_region": new_region, "expected_old_region": old_region},
             timeout=3,
         )
@@ -358,9 +632,9 @@ def move_user(oid, new_region):
         if update_resp.status_code != 200:
             delete_user(new_region, oid)
             steps.append("Directory update failed. Rolled back the new copy.")
-            return None, steps, f"Directory update failed: {update_resp.text}"
+            return None, steps, f"Directory update failed via {used_directory}: {update_resp.text}"
 
-        steps.append(f"Updated Directory: {oid} -> {new_region}")
+        steps.append(f"Updated Directory via {used_directory}: {oid} -> {new_region}")
 
         delete_user(old_region, oid)
         steps.append(f"Deleted old copy from Node {old_region}")
@@ -376,6 +650,20 @@ def move_user(oid, new_region):
 
 
 def create_user_object_manually(oid, username, bio, region, interests_text):
+    """
+    Tạo User object thủ công từ Demo UI.
+
+    Luồng xử lý:
+    1. Kiểm tra input: OID, username, region.
+    2. Check duplicate OID trong Directory.
+    3. Nếu OID đã tồn tại -> báo Duplicate OID, không tạo user.
+    4. Nếu OID chưa tồn tại -> insert user vào Regional Node được chọn.
+    5. Register OID -> Region vào Directory.
+    6. Nếu register Directory thất bại -> rollback bằng cách xóa user vừa tạo.
+
+    Điểm mới:
+    - Check duplicate/register Directory đều có fallback sang Directory replica.
+    """
     steps = [f"Create request received for OID: {oid}"]
 
     oid = (oid or "").strip()
@@ -395,7 +683,7 @@ def create_user_object_manually(oid, username, bio, region, interests_text):
 
     # 1. Check duplicate OID in Directory first.
     try:
-        lookup_resp = requests.get(f"{DIRECTORY_URL}/lookup/{oid}", timeout=2)
+        lookup_resp, used_directory = directory_request("GET", f"/lookup/{oid}", timeout=2)
         if lookup_resp.status_code == 200:
             current_region = lookup_resp.json().get("location", "UNKNOWN")
             error = f"Duplicate OID: {oid} already exists in Directory at region {current_region}."
@@ -403,11 +691,11 @@ def create_user_object_manually(oid, username, bio, region, interests_text):
             return None, steps, error
 
         if lookup_resp.status_code != 404:
-            error = f"Cannot verify duplicate OID. Directory response: {lookup_resp.text}"
+            error = f"Cannot verify duplicate OID via {used_directory}. Directory response: {lookup_resp.text}"
             steps.append(f"ERROR: {error}")
             return None, steps, error
 
-        steps.append("Directory check passed: OID does not exist.")
+        steps.append(f"Directory check passed via {used_directory}: OID does not exist.")
     except requests.exceptions.RequestException as exc:
         error = f"Directory Server unavailable while checking duplicate OID: {exc}"
         steps.append(f"ERROR: {error}")
@@ -454,8 +742,9 @@ def create_user_object_manually(oid, username, bio, region, interests_text):
 
     # 4. Register OID in Directory Server.
     try:
-        register_resp = requests.post(
-            f"{DIRECTORY_URL}/register",
+        register_resp, used_directory = directory_request(
+            "POST",
+            "/register",
             json={"oid": oid, "region": region},
             timeout=3,
         )
@@ -463,11 +752,11 @@ def create_user_object_manually(oid, username, bio, region, interests_text):
         if register_resp.status_code not in (200, 201):
             # Rollback object if Directory registration fails.
             delete_user(region, oid)
-            error = f"Directory registration failed. Rolled back user in Node {region}. Response: {register_resp.text}"
+            error = f"Directory registration failed via {used_directory}. Rolled back user in Node {region}. Response: {register_resp.text}"
             steps.append(f"ERROR: {error}")
             return None, steps, error
 
-        steps.append(f"Registered Directory mapping: {oid} -> {region}.")
+        steps.append(f"Registered Directory mapping via {used_directory}: {oid} -> {region}.")
         steps.append("Create completed. New User object is now queryable by OID.")
         return user, steps, None
     except requests.exceptions.RequestException as exc:
@@ -478,6 +767,15 @@ def create_user_object_manually(oid, username, bio, region, interests_text):
 
 
 def get_ui_state():
+    """
+    Gom dữ liệu trạng thái để trả về cho front-end.
+
+    API /api/state dùng hàm này để lấy:
+    - health của Directory replicas và Regional Nodes.
+    - danh sách OID trong bảng directory.
+    - 10 OID đầu tiên để preview.
+    - tổng số OID.
+    """
     directory = fetch_directory_from_server()
     items = list(directory.items())
     return {
@@ -485,7 +783,7 @@ def get_ui_state():
         "directory_items": items,
         "directory_preview": items[:10],
         "directory_count": len(directory),
-        "directory_file": "MySQL table: directory",
+        "directory_file": "MySQL table: directory | Directory replicas: 5000, 5010, 5020",
     }
 
 
@@ -826,7 +1124,7 @@ HTML = """
                 killNodeBtn.addEventListener("click", async function (event) {
                     event.preventDefault();
                     const region = failureRegionSelect ? failureRegionSelect.value : "EU";
-                    if (!confirm(`Kill Node ${region}?`)) return;
+                    if (!confirm(`Kill selected service: ${region}?`)) return;
                     setBusy(killNodeBtn, "Killing...");
                     try {
                         const response = await fetch("/api/kill-node", {
@@ -987,18 +1285,26 @@ HTML = """
 
             <button id="refresh-btn" type="button">Refresh</button>
 
-            <label style="margin-top: 12px;">Chọn node để test fail case</label>
+            <label style="margin-top: 12px;">Chọn service để test fail case</label>
             <select id="failure-region">
-                <option value="NA">Node NA</option>
-                <option value="EU" selected>Node EU</option>
-                <option value="ASIA">Node ASIA</option>
+                <optgroup label="Regional Nodes">
+                    <option value="NA">Node NA</option>
+                    <option value="EU" selected>Node EU</option>
+                    <option value="ASIA">Node ASIA</option>
+                </optgroup>
+                <optgroup label="Directory Servers">
+                    <option value="DIRECTORY_5000">Directory 5000</option>
+                    <option value="DIRECTORY_5010">Directory 5010</option>
+                    <option value="DIRECTORY_5020">Directory 5020</option>
+                </optgroup>
             </select>
 
-            <button id="kill-node-btn" type="button" style="background:#dc2626;">Kill Selected Node</button>
-            <button id="start-node-btn" type="button" style="background:#16a34a;">Restart Selected Node</button>
+            <button id="kill-node-btn" type="button" style="background:#dc2626;">Kill Selected Service</button>
+            <button id="start-node-btn" type="button" style="background:#16a34a;">Restart Selected Service</button>
 
             <div class="note" style="margin-top: 12px;">
-                Có thể kill NA, EU hoặc ASIA. Khi node bị kill, trạng thái node đó sẽ chuyển thành DOWN.
+                Có thể kill/restart NA, EU, ASIA hoặc từng Directory Server. Nếu Directory 5000 bị kill,
+                hệ thống vẫn có thể fallback sang Directory 5010 hoặc 5020 nếu các replica đó còn ALIVE.
             </div>
         </section>
 
@@ -1147,16 +1453,24 @@ HTML = """
 
 @app.route("/", methods=["GET"])
 def index():
+    """Render trang web Demo UI chính."""
     return render_template_string(HTML)
 
 
 @app.route("/api/state", methods=["GET"])
 def api_state():
+    """API cho front-end lấy health + directory preview để refresh giao diện."""
     return jsonify(get_ui_state())
 
 
 @app.route("/api/generate-data", methods=["POST"])
 def api_generate_data():
+    """
+    API chạy generate_data.py từ Demo UI.
+
+    Dùng khi MySQL chưa có dữ liệu hoặc muốn reset lại 300 users.
+    Hàm dùng subprocess để gọi file generate_data.py bằng đúng Python hiện tại.
+    """
     try:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
@@ -1194,6 +1508,7 @@ def api_generate_data():
 
 @app.route("/api/create-user", methods=["POST"])
 def api_create_user():
+    """API nhận form Create User Object Manually từ giao diện."""
     oid = request.form.get("oid", "").strip()
     username = request.form.get("username", "").strip()
     bio = request.form.get("bio", "").strip()
@@ -1217,6 +1532,7 @@ def api_create_user():
 
 @app.route("/api/query", methods=["POST"])
 def api_query():
+    """API xử lý Query User by OID từ giao diện."""
     oid = request.form.get("oid", "").strip()
     if not oid:
         return jsonify({"steps": [], "error": "OID is required. Directory is empty or no OID was selected.", "user": None})
@@ -1227,6 +1543,7 @@ def api_query():
 
 @app.route("/api/move", methods=["POST"])
 def api_move():
+    """API xử lý Move User sang region khác từ giao diện."""
     oid = request.form.get("oid", "").strip()
     new_region = request.form.get("new_region", "").strip()
 
@@ -1241,16 +1558,17 @@ def api_move():
 
 @app.route("/api/kill-node", methods=["POST"])
 def api_kill_node():
+    """API kill Regional Node được chọn để demo failure case."""
     data = request.get_json(silent=True) or {}
     region = data.get("region", "EU").upper()
     ok, message = kill_node_process(region)
 
     return jsonify({
         "steps": [
-            f"Requested failure demo: Kill Node {region}.",
+            f"Requested failure demo: Kill service {region}.",
             message,
             "Refresh System Health to verify node status.",
-            "Now query an OID that belongs to the killed node to show controlled failure.",
+            "If a Regional Node was killed, query an OID in that node. If a Directory was killed, query any OID to test replica fallback.",
         ],
         "error": None if ok else message,
         "user": None,
@@ -1259,16 +1577,17 @@ def api_kill_node():
 
 @app.route("/api/start-node", methods=["POST"])
 def api_start_node():
+    """API restart Regional Node đã kill để demo recovery."""
     data = request.get_json(silent=True) or {}
     region = data.get("region", "EU").upper()
     ok, message = start_node_process(region)
 
     return jsonify({
         "steps": [
-            f"Requested restart: Node {region}.",
+            f"Requested restart: service {region}.",
             message,
             "Refresh System Health to verify node status.",
-            "Query the same OID again to prove recovery.",
+            "Query again to prove recovery or Directory replica fallback.",
         ],
         "error": None if ok else message,
         "user": None,
@@ -1279,5 +1598,6 @@ if __name__ == "__main__":
     print("Demo UI running at http://127.0.0.1:8000")
     print("Project folder:", BASE_DIR)
     print("Storage: MySQL table: directory")
-    print("Make sure Directory Server and all Regional Nodes are already running.")
+    print("Directory replicas:", ", ".join(DIRECTORY_URLS))
+    print("Make sure at least one Directory Server and all Regional Nodes are already running.")
     app.run(host="127.0.0.1", port=8000, debug=False, use_reloader=False)
