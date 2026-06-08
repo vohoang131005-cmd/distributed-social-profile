@@ -33,7 +33,7 @@ import requests
 #       app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
 # ============================================================
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))#Dòng này lấy thư mục hiện tại của project.
 
 # Danh sách Directory Server replica.
 # Tất cả các Directory Server này cùng đọc/ghi bảng `directory` trên Directory MySQL Server port 3310.
@@ -48,7 +48,7 @@ DIRECTORY_URLS = [
 DIRECTORY_URL = DIRECTORY_URLS[0]
 SITE_URLS = {
     "NA": "http://127.0.0.1:5001",
-    "EU": "http://127.0.0.1:5002",
+    "EU": "http://127.0.0.1:5002",#Khi Directory trả về EU, Demo UI biết phải gọi:
     "ASIA": "http://127.0.0.1:5003",
 }
 REGIONS = ["NA", "EU", "ASIA"]
@@ -73,7 +73,7 @@ SERVICE_CONFIG = {
         "args": ["NA", "5001"],
         "process_marker": "regional_node.py",
     },
-    "EU": {
+    "EU": {#Nếu bấm Restart Node EU: Demo UI chạy lại file regional_node.py với tham số EU 5002.
         "label": "Node EU",
         "port": 5002,
         "script": "regional_node.py",
@@ -126,7 +126,16 @@ def get_project_python_executable():
     - Nếu Demo UI đang chạy bằng Python ngoài hệ thống thay vì .venv,
       service con có thể lỗi thiếu thư viện mysql-connector-python.
     - Hàm này ưu tiên dùng .venv trong project nếu tồn tại.
-    """
+    ì khi Demo UI bấm Restart service, nó dùng subprocess để chạy lại:
+        regional_node.py
+        directory_server.py
+        Nếu chạy sai Python, có thể lỗi thiếu thư viện như:
+        mysql-connector-python
+        Flask
+        requests
+        Nói ngắn gọn:
+        Hàm này đảm bảo service restart bằng đúng môi trường Python của project.
+            """
     if is_windows():
         venv_python = os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe")
     else:
@@ -187,11 +196,11 @@ def directory_request(method, path, **kwargs):
 
 # ========================= PROCESS HELPERS =========================
 
-def is_windows():
+def is_windows():#iểm tra hệ điều hành có phải Windows không.Vì lệnh kill process trên Windows khác Linux/macOS.
     return platform.system().lower().startswith("windows")
 
 
-def run_silent(cmd):
+def run_silent(cmd):#Nó hỗ trợ cho các chức năng Kill / Restart service trên Demo UI.
     kwargs = {
         "capture_output": True,
         "text": True,
@@ -203,7 +212,9 @@ def run_silent(cmd):
 
 
 def get_pids_by_port(port):
-    """Return PIDs listening on a port."""
+    """Return PIDs listening on a port. Để kill đúng service.
+
+Ví dụ kill Node EU thì phải kill PID đang listen port 5002, không kill nhầm Directory hay Node khác."""
     pids = set()
 
     if is_windows():
@@ -254,12 +265,7 @@ def kill_pid_only(pid):
     """
     Kill đúng một PID đang listen trên port được chọn.
 
-    Bản sửa quan trọng:
-    - Không dùng taskkill /T trên Windows.
-    - Không kill parent process.
-    - Không kill process tree.
-    - Tránh lỗi chọn Directory 5000 nhưng Directory 5010, 5020,
-      EU hoặc ASIA bị kill theo do chung parent/process tree.
+
 
     Vì sao chỉ kill PID theo port?
     - Mỗi Flask service đang listen trên một port riêng.
@@ -467,6 +473,8 @@ def fetch_directory_from_server():
             "oid-2": "EU",
             "oid-3": "ASIA"
         }
+    Directory Mapping Preview
+    Total OIDs
     """
     try:
         resp, used_directory = directory_request("GET", "/all", timeout=3)

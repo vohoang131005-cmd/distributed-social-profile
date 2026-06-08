@@ -1,6 +1,6 @@
 import os
-import sys
-from flask import Flask, request, jsonify
+import sys#Đọc tham số dòng lệnh, ví dụ python directory_server.py 5010.
+from flask import Flask, request, jsonify#Tạo web API server.
 from db import get_directory_connection, get_directory_db_config, VALID_REGIONS
 
 # ============================================================
@@ -31,13 +31,13 @@ from db import get_directory_connection, get_directory_db_config, VALID_REGIONS
 #     đều không đọc được bảng directory.
 # ============================================================
 
-app = Flask(__name__)
+app = Flask(__name__)#app là server API Directory.Tất cả route như /health, /lookup, /update đều gắn vào app này.
 
 # PORT lấy theo thứ tự ưu tiên:
 #   1. Biến môi trường DIRECTORY_PORT
 #   2. Tham số dòng lệnh, ví dụ: python directory_server.py 5010
 #   3. Mặc định là 5000
-PORT = int(os.getenv("DIRECTORY_PORT", sys.argv[1] if len(sys.argv) > 1 else 5000))
+PORT = int(os.getenv("DIRECTORY_PORT", sys.argv[1] if len(sys.argv) > 1 else 5000))#Dòng này quyết định Directory Server chạy ở port nào.
 
 # INSTANCE_NAME dùng để phân biệt các Directory Server replica.
 INSTANCE_NAME = os.getenv("DIRECTORY_NAME", f"directory-{PORT}")
@@ -46,6 +46,9 @@ INSTANCE_NAME = os.getenv("DIRECTORY_NAME", f"directory-{PORT}")
 def close_db(conn=None, cursor=None):
     """
     Đóng cursor và connection MySQL an toàn.
+    Tránh rò rỉ connection.
+    Tránh treo kết nối MySQL.
+    Giúp server chạy ổn định hơn.
 
     Hàm này được gọi trong finally để đảm bảo:
         - thành công cũng đóng DB,
@@ -112,6 +115,7 @@ def handle_unexpected_error(exc):
 def index():
     """
     API trang chủ của Directory Server.
+    API này chủ yếu dùng để kiểm tra nhanh server đang chạy đúng chưa.
 
     Dùng để xem nhanh server đang chạy port nào,
     instance nào, dùng database server nào.
@@ -139,6 +143,8 @@ def index():
 def health():
     """
     API kiểm tra Directory Server process còn sống không.
+    Directory Server vẫn alive
+    nhưng database_status = error
 
     Lưu ý:
         - API này kiểm tra process Flask alive.
@@ -177,7 +183,8 @@ def health():
 def test_db():
     """
     API kiểm tra kết nối Directory DB.
-
+    Directory có kết nối đúng database không?
+    Bảng directory có bao nhiêu OID?
     Chức năng:
         1. Kết nối tới MySQL Server port 3310.
         2. Kiểm tra database hiện tại.
@@ -226,7 +233,7 @@ def get_all_directory():
     """
     API lấy toàn bộ mapping OID -> Region.
 
-    Demo UI dùng API này để hiển thị Directory Mapping Preview.
+    Demo UI dùng API này để hiển thị Directory Mapping Preview.Total OIDs
 
     SQL:
         SELECT oid, region FROM directory ORDER BY oid
@@ -271,7 +278,7 @@ def get_all_directory():
 def lookup(oid):
     """
     API lookup OID.
-
+    Nó nhận một OID, sau đó trả về region hiện tại của OID đó.
     Input:
         OID
 

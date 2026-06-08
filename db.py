@@ -1,12 +1,9 @@
-import os
-import mysql.connector
+import os # đọc biến môi trường
+import mysql.connector # kết nối đến mysql
 
 # ============================================================
 # DATABASE CONNECTION HELPER - MULTI MYSQL SERVER VERSION
 #
-# Mục tiêu:
-#   - Không dùng một database tập trung chứa tất cả bảng nữa.
-#   - Mỗi thành phần chính có một MySQL Server riêng.
 #
 # Kiến trúc database server giả lập:
 #   1. Directory MySQL Server
@@ -38,7 +35,7 @@ import mysql.connector
 #   - Node NA chỉ kết nối NA DB.
 #   - Node EU chỉ kết nối EU DB.
 #   - Node ASIA chỉ kết nối ASIA DB.
-#   - Không còn 1 database duy nhất chứa directory/users_na/users_eu/users_asia.
+#
 #
 # Cách đổi cấu hình:
 #   Có thể đổi bằng biến môi trường, ví dụ:
@@ -53,7 +50,7 @@ import mysql.connector
 
 
 # Các region hợp lệ trong bài.
-VALID_REGIONS = {"NA", "EU", "ASIA"}
+VALID_REGIONS = {"NA", "EU", "ASIA"} # hệ thống chỉ chấp nhận 3 region này
 
 
 def _env_int(name, default_value):
@@ -107,7 +104,7 @@ def _mysql_config(prefix, default_port, default_database):
     }
 
 
-# Cấu hình MySQL Server riêng cho Directory.
+# Cấu hình MySQL Server riêng cho Directory.Region nào đi với database nào.
 DIRECTORY_DB_CONFIG = _mysql_config(
     prefix="DIRECTORY_DB",
     default_port=3310,
@@ -140,6 +137,9 @@ def public_config(config):
     Trả về cấu hình DB để hiển thị/debug nhưng che password.
 
     Không nên in password thật ra console hoặc API.
+    Vì khi in log hoặc trả API debug, không nên lộ password MySQL thật.
+
+Ví dụ trong console  thấy:Directory DB: {'host': '127.0.0.1', 'port': 3310, 'user': 'root', 'password': '***', 'database': 'directory_db'}
     """
     safe = dict(config)
     safe["password"] = "***"
@@ -152,7 +152,13 @@ def get_directory_connection():
 
     Dùng bởi:
         - directory_server.py
+        lookup OID
+        register OID mới
+        update mapping khi move user
+        get all mapping
+        test-db
         - generate_data.py
+        Dùng để ghi 300 mapping ban đầu:
 
     Kết nối tới:
         port 3310
@@ -175,7 +181,9 @@ def get_node_connection(region):
 
     Dùng bởi:
         - regional_node.py
+        để kết nối node_eu_db
         - generate_data.py
+        để insert vào node_eu_db.users.
     """
     region = region.upper()
 
@@ -187,9 +195,11 @@ def get_node_connection(region):
 
 def get_node_db_config(region):
     """
+    Dùng để in ra console hoặc trả về API /health, /test-db.
     Lấy cấu hình DB của một Regional Node để hiển thị/debug.
 
     Không trả password thật.
+
     """
     region = region.upper()
 
@@ -201,6 +211,7 @@ def get_node_db_config(region):
 
 def get_directory_db_config():
     """
+Hàm này trả cấu hình Directory DB để debug, nhưng che password.
     Lấy cấu hình DB của Directory Server để hiển thị/debug.
 
     Không trả password thật.
@@ -215,12 +226,10 @@ def user_table():
     Vì mỗi node đã có database riêng nên bảng user ở tất cả node đều tên là:
         users
 
-    Bản cũ:
-        users_na, users_eu, users_asia trong cùng 1 database.
-
-    Bản mới:
         node_na_db.users
         node_eu_db.users
         node_asia_db.users
+
+    Nếu sau này đổi tên bảng, chỉ cần sửa tại đây.
     """
     return "users"

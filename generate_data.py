@@ -1,12 +1,12 @@
-import json
-import uuid
-from faker import Faker
+import json #Chuyển danh sách interests[] thành JSON để lưu vào MySQL.
+import uuid#Sinh OID duy nhất cho mỗi User object.
+from faker import Faker#Tạo dữ liệu giả như username, bio, interests.
 from db import (
-    VALID_REGIONS,
-    get_directory_connection,
-    get_node_connection,
-    get_directory_db_config,
-    get_node_db_config,
+    VALID_REGIONS,#Lấy thông tin DB của từng node để debug.
+    get_directory_connection,#Kết nối tới directory_db port 3310.
+    get_node_connection,#Kết nối tới DB node theo region: NA/EU/ASIA.
+    get_directory_db_config,#Lấy thông tin Directory DB để in ra console, che password.
+    get_node_db_config,#Lấy thông tin DB của từng node để debug.
     user_table,
 )
 
@@ -40,8 +40,10 @@ REGIONS = ["NA", "EU", "ASIA"]
 
 def close_db(conn=None, cursor=None):
     """
+    cursor = đối tượng dùng để chạy câu SQL
+    conn = kết nối đến database
     Đóng cursor và connection an toàn.
-
+    Sau khi dùng xong phải đóng lại để tránh treo kết nối.
     Hàm này dùng nhiều lần để đảm bảo kết nối MySQL được đóng đúng,
     kể cả khi chương trình có lỗi.
     """
@@ -133,7 +135,7 @@ def ensure_node_schema(region):
 def ensure_all_schemas():
     """
     Tạo tất cả bảng cần thiết trên 4 MySQL Server.
-
+Không cần tạo bảng thủ công nếu database mới tạo.
     Gồm:
         - directory_db.directory
         - node_na_db.users
@@ -219,7 +221,13 @@ def clear_node_data(region):
 def clear_old_data():
     """
     Xóa dữ liệu cũ ở cả 4 database server.
+Đảm bảo sau khi generate lại thì dữ liệu sạch:
+Directory = 300
+NA = 100
+EU = 100
+ASIA = 100
 
+Nếu không xóa, có thể bị trùng OID hoặc dữ liệu cũ còn sót.
     Dùng trước khi generate lại dữ liệu mới để đảm bảo:
         directory = 300
         NA = 100
@@ -267,12 +275,26 @@ def insert_user_into_node(cursor, user):
             user["bio"],
             user["region"],
             json.dumps(user["interests"], ensure_ascii=False),
-        )
-    )
+            """
+            Vì sao dùng json.dumps()?
 
+           Vì interests trong Python là list:
 
+          ["AI", "music", "database"]
+
+         Nhưng MySQL cột interests là JSON, nên cần chuyển list thành chuỗi JSON:
+
+         ["AI", "music", "database"]
+         Vì sao dùng CAST(%s AS JSON)?
+
+        Để MySQL hiểu giá trị truyền vào là kiểu JSON.
+"""
+                )
+            )
+        
+        
 def insert_users(users):
-    """
+            """
     Insert toàn bộ user vào hệ thống phân tán.
 
     Luồng:
@@ -319,7 +341,7 @@ def insert_users(users):
         for conn in node_conns.values():
             conn.commit()
 
-    except Exception:
+    except Exception:#Nếu lỗi thì rollback,Hủy các thay đổi chưa commit.
         if dir_conn is not None:
             dir_conn.rollback()
         for conn in node_conns.values():

@@ -37,7 +37,7 @@ port = int(sys.argv[2]) if len(sys.argv) > 2 else 5001
 if region not in VALID_REGIONS:
     raise ValueError(f"Invalid region: {region}. Use NA, EU, or ASIA.")
 
-TABLE_NAME = user_table()
+TABLE_NAME = user_table()#Lấy tên bảng
 app = Flask(__name__)
 
 
@@ -130,7 +130,9 @@ def row_to_user(row):
 def handle_unexpected_error(exc):
     """
     Bắt lỗi chưa xử lý và trả về JSON.
-
+    Demo UI/client dễ đọc lỗi.
+    Biết lỗi xảy ra ở node nào.
+    Biết node đang kết nối database nào.
     Giúp Demo UI/client không nhận trang HTML lỗi khó đọc.
     """
     print("UNEXPECTED ERROR:", repr(exc))
@@ -254,7 +256,7 @@ def create_user():
             "status": "created",
             "oid": oid,
             "region": region,
-            "database_server": get_node_db_config(region),
+            "database_server": get_node_db_config(region),#Kết nối database của node hiện tại
         }), 201
 
     except Exception:
@@ -317,6 +319,7 @@ def delete_user(oid):
 @app.route("/health", methods=["GET"])
 def health():
     """
+    Kiểm tra node hiện tại có alive không và DB có kết nối được không.
     API health check của Regional Node.
 
     Trả về:
